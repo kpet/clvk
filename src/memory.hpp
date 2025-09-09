@@ -583,9 +583,9 @@ struct cvk_image : public cvk_mem {
                   /* FIXME parent */ nullptr,
                   /* FIXME parent_offset */ 0, std::move(properties),
                   desc->image_type),
-          m_desc(*desc), m_format(*format), m_image(VK_NULL_HANDLE),
-          m_sampled_view(VK_NULL_HANDLE), m_storage_view(VK_NULL_HANDLE),
-          m_buffer_view(VK_NULL_HANDLE) {
+          m_desc(*desc), m_format(*format), m_vk_format(VK_FORMAT_UNDEFINED),
+          m_image(VK_NULL_HANDLE), m_sampled_view(VK_NULL_HANDLE),
+          m_storage_view(VK_NULL_HANDLE), m_buffer_view(VK_NULL_HANDLE) {
         // All images require asynchronous initialiation for the initial
         // layout transition (and copy/use host ptr init) apart from
         // those backed by a texel buffer
@@ -659,6 +659,7 @@ struct cvk_image : public cvk_mem {
         return m_buffer_view;
     }
     const cl_image_format& format() const { return m_format; }
+    VkFormat vulkan_format() const { return m_vk_format; }
     size_t element_size() const {
         switch (m_format.image_channel_data_type) {
         case CL_UNORM_SHORT_555:
@@ -881,6 +882,7 @@ private:
 
     const cl_image_desc m_desc;
     const cl_image_format m_format;
+    VkFormat m_vk_format;
     VkImage m_image;
     VkImageView m_sampled_view;
     VkImageView m_storage_view;

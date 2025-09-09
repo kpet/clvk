@@ -1445,12 +1445,34 @@ cl_int cvk_command_copy_buffer::do_action() {
 
 namespace {
 template <typename T>
-void memset_multi(void* dst, void* pattern_ptr, size_t size) {
-    T pattern = *static_cast<T*>(pattern_ptr);
+void memset_multi(void* dst, const void* pattern_ptr, size_t size) {
+    T pattern;
+    memcpy(&pattern, pattern_ptr, sizeof(pattern));
     auto end = pointer_offset(dst, size);
     while (dst < end) {
         *static_cast<T*>(dst) = pattern;
         dst = pointer_offset(dst, sizeof(pattern));
+    }
+}
+
+void fill_buffer_with_pattern(void* begin, size_t size, const void* pattern_ptr,
+                              size_t pattern_size) {
+    if (pattern_size == 1) {
+        int pattern = *static_cast<const uint8_t*>(pattern_ptr);
+        memset(begin, pattern, size);
+    } else if (pattern_size == 2) {
+        memset_multi<uint16_t>(begin, pattern_ptr, size);
+    } else if (pattern_size == 4) {
+        memset_multi<uint32_t>(begin, pattern_ptr, size);
+    } else if (pattern_size == 8) {
+        memset_multi<uint64_t>(begin, pattern_ptr, size);
+    } else {
+        auto address = begin;
+        auto end = pointer_offset(begin, size);
+        while (address < end) {
+            memcpy(address, pattern_ptr, pattern_size);
+            address = pointer_offset(address, pattern_size);
+        }
     }
 }
 } // namespace
@@ -1464,24 +1486,7 @@ cl_int cvk_command_fill_buffer::do_action() {
     }
 
     auto begin = pointer_offset(m_buffer->host_va(), m_offset);
-    auto end = pointer_offset(begin, m_size);
-
-    if (m_pattern_size == 1) {
-        int pattern = *reinterpret_cast<uint8_t*>(m_pattern.data());
-        memset(begin, pattern, m_size);
-    } else if (m_pattern_size == 2) {
-        memset_multi<uint16_t>(begin, m_pattern.data(), m_size);
-    } else if (m_pattern_size == 4) {
-        memset_multi<uint32_t>(begin, m_pattern.data(), m_size);
-    } else if (m_pattern_size == 8) {
-        memset_multi<uint64_t>(begin, m_pattern.data(), m_size);
-    } else {
-        auto address = begin;
-        while (address < end) {
-            memcpy(address, m_pattern.data(), m_pattern_size);
-            address = pointer_offset(address, m_pattern_size);
-        }
-    }
+    fill_buffer_with_pattern(begin, m_size, m_pattern.data(), m_pattern_size);
 
     return CL_COMPLETE;
 }
@@ -1892,4 +1897,183 @@ cvk_command_image_init::build_batchable_inner(cvk_command_buffer& cmdbuf) {
     }
 
     return CL_SUCCESS;
+}
+
+namespace {
+struct fill_image_color_info {
+    const char* type;
+    const char* write_suffix;
+};
+
+fill_image_color_info get_fill_image_color_info(cl_channel_type data_type) {
+    switch (data_type) {
+    default:
+        CVK_ASSERT(false);
+        return {nullptr, nullptr};
+    case CL_SNORM_INT8:
+    case CL_SNORM_INT16:
+    case CL_UNORM_SHORT_565:
+    case CL_UNORM_SHORT_555:
+    case CL_UNORM_INT_101010:
+    case CL_UNORM_INT_101010_2:
+    case CL_UNORM_INT8:
+    case CL_UNORM_INT16:
+    case CL_FLOAT:
+    case CL_HALF_FLOAT:
+        return {"float4", "f"};
+    case CL_UNSIGNED_INT8:
+    case CL_UNSIGNED_INT16:
+    case CL_UNSIGNED_INT32:
+        return {"uint4", "ui"};
+    case CL_SIGNED_INT8:
+    case CL_SIGNED_INT16:
+    case CL_SIGNED_INT32:
+        return {"int4", "i"};
+    }
+}
+
+struct fill_image_type_info {
+    cl_uint dimensions;
+    const char* type;
+    const char* coord;
+};
+
+fill_image_type_info get_fill_image_type_info(cl_mem_object_type type) {
+    const char* coord_1d = "(int)get_global_id(0) + origin.x";
+    const char* coord_2d =
+        "(int2)(get_global_id(0), get_global_id(1)) + origin.xy";
+    const char* coord_3d = "(int4)(get_global_id(0), get_global_id(1), "
+                           "get_global_id(2), 0) + origin";
+    switch (type) {
+    default:
+        CVK_ASSERT(false);
+        return {0, nullptr, nullptr};
+    case CL_MEM_OBJECT_IMAGE1D:
+        return {1, "image1d_t", coord_1d};
+    case CL_MEM_OBJECT_IMAGE1D_ARRAY:
+        return {2, "image1d_array_t", coord_2d};
+    case CL_MEM_OBJECT_IMAGE2D:
+        return {2, "image2d_t", coord_2d};
+    case CL_MEM_OBJECT_IMAGE2D_ARRAY:
+        return {3, "image2d_array_t", coord_3d};
+    case CL_MEM_OBJECT_IMAGE3D:
+        return {3, "image3d_t", coord_3d};
+    }
+}
+} // namespace
+
+bool cvk_command_fill_image_on_device::use_staging_buffer() const {
+    auto dev = m_queue->device();
+    return m_image->has_flags(CL_MEM_READ_ONLY) || !dev->compiler_available() ||
+           !dev->supports_storage_image_write_without_format(
+               m_image->vulkan_format());
+}
+
+cl_int
+cvk_command_fill_image_on_device::init(const void* fill_color,
+                                       const std::array<size_t, 3>& origin,
+                                       const std::array<size_t, 3>& region) {
+    if (use_staging_buffer()) {
+        return init_staging_buffer(fill_color, origin, region);
+    }
+    return init_kernel(fill_color, origin, region);
+}
+
+cl_int cvk_command_fill_image_on_device::init_staging_buffer(
+    const void* fill_color, const std::array<size_t, 3>& origin,
+    const std::array<size_t, 3>& region) {
+    cvk_image::fill_pattern_array pattern;
+    size_t pattern_size;
+    m_image->prepare_fill_pattern(fill_color, pattern, &pattern_size);
+
+    size_t size = region[0] * region[1] * region[2] * pattern_size;
+    cl_int err;
+    auto buf = cvk_buffer::create(m_queue->context(), CL_MEM_READ_ONLY, size,
+                                  nullptr, &err);
+    if (err != CL_SUCCESS || buf == nullptr || !buf->map_write_only()) {
+        return CL_OUT_OF_RESOURCES;
+    }
+
+    fill_buffer_with_pattern(buf->host_va(), size, pattern.data(),
+                             pattern_size);
+    buf->unmap_to_write(0, VK_WHOLE_SIZE);
+
+    m_cmd = std::make_unique<cvk_command_buffer_image_copy>(
+        CL_COMMAND_FILL_IMAGE, CL_COMMAND_COPY_BUFFER_TO_IMAGE, m_queue,
+        buf.get(), m_image, 0, origin, region);
+    buf.release()->release();
+    return CL_SUCCESS;
+}
+
+cl_int cvk_command_fill_image_on_device::init_kernel(
+    const void* fill_color, const std::array<size_t, 3>& origin,
+    const std::array<size_t, 3>& region) {
+    const char* kernel_name = "fill_image";
+    auto type_info = get_fill_image_type_info(m_image->type());
+    auto color =
+        get_fill_image_color_info(m_image->format().image_channel_data_type);
+    if (type_info.type == nullptr || color.type == nullptr) {
+        return CL_OUT_OF_RESOURCES;
+    }
+
+    std::string source = std::string("kernel void ") + kernel_name +
+                         "(write_only " + type_info.type + " image, " +
+                         color.type + " color, int4 origin) { write_image" +
+                         color.write_suffix + "(image, " + type_info.coord +
+                         ", color); }";
+
+    auto program = std::make_unique<cvk_program>(m_queue->context());
+    program->append_source(source.c_str(), source.size());
+    const cl_device_id device = static_cast<cl_device_id>(m_queue->device());
+    cl_int err = program->build(build_operation::build, 1, &device, nullptr, 0,
+                                nullptr, nullptr, nullptr, nullptr);
+    if (err != CL_SUCCESS) {
+        cvk_error_fn("fail to build program (%d)", err);
+        return CL_OUT_OF_RESOURCES;
+    }
+
+    auto kernel = std::make_unique<cvk_kernel>(program.get(), kernel_name);
+    program.release()->release();
+    err = kernel->init();
+    if (err != CL_SUCCESS) {
+        cvk_error_fn("fail to init kernel (%d)", err);
+        return CL_OUT_OF_RESOURCES;
+    }
+    cl_mem mem = m_image;
+    err = kernel->set_arg(0, sizeof(mem), &mem);
+    if (err != CL_SUCCESS) {
+        cvk_error_fn("fail to set image arg (%d)", err);
+        return CL_OUT_OF_RESOURCES;
+    }
+    err = kernel->set_arg(1, cvk_image::FILL_PATTERN_MAX_SIZE, fill_color);
+    if (err != CL_SUCCESS) {
+        cvk_error_fn("fail to set color arg (%d)", err);
+        return CL_OUT_OF_RESOURCES;
+    }
+    std::array<cl_int, 4> origin_arg = {
+        static_cast<cl_int>(origin[0]),
+        static_cast<cl_int>(origin[1]),
+        static_cast<cl_int>(origin[2]),
+        0,
+    };
+    err = kernel->set_arg(2, sizeof(origin_arg), origin_arg.data());
+    if (err != CL_SUCCESS) {
+        cvk_error_fn("fail to set origin arg (%d)", err);
+        return CL_OUT_OF_RESOURCES;
+    }
+
+    cl_uint work_dim = type_info.dimensions;
+    cvk_ndrange ndrange(work_dim, nullptr, region.data(), nullptr);
+    m_queue->device()->select_work_group_size(kernel.get(), ndrange.gws,
+                                              ndrange.lws);
+    m_cmd = std::make_unique<cvk_command_kernel>(m_queue, kernel.get(),
+                                                 work_dim, ndrange);
+    kernel.release()->release();
+    return CL_SUCCESS;
+}
+
+cl_int cvk_command_fill_image_on_device::build_batchable_inner(
+    cvk_command_buffer& cmdbuf) {
+    CVK_ASSERT(m_cmd != nullptr);
+    return m_cmd->build_batchable_inner(cmdbuf);
 }
