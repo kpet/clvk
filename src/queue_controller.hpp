@@ -16,12 +16,17 @@
 
 #include "queue.hpp"
 
+struct cvk_command_batch;
+
 struct cvk_queue_controller {
     cvk_queue_controller(cvk_command_queue* queue) : m_queue(queue) {}
 
     virtual ~cvk_queue_controller() {}
 
-    virtual void update_after_end_current_command_batch(bool from_flush) {
+    virtual void
+    update_after_end_current_command_batch(cvk_command_batch* cmd_batch,
+                                           bool from_flush) {
+        (void)cmd_batch;
         (void)from_flush;
     }
 
@@ -34,7 +39,8 @@ protected:
 struct cvk_queue_controller_batch_parameters : public cvk_queue_controller {
     cvk_queue_controller_batch_parameters(cvk_command_queue* queue);
 
-    void update_after_end_current_command_batch(bool from_flush) override final;
+    void update_after_end_current_command_batch(cvk_command_batch* cmd_batch,
+                                                bool from_flush) override final;
 
     void update_after_empty_flush() override final;
 

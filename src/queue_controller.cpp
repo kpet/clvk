@@ -85,9 +85,10 @@ void cvk_queue_controller_batch_parameters::update_after_empty_flush() {
 }
 
 void cvk_queue_controller_batch_parameters::
-    update_after_end_current_command_batch(bool from_flush) {
+    update_after_end_current_command_batch(cvk_command_batch* cmd_batch,
+                                           bool from_flush) {
     TRACE_FUNCTION();
-    if (!m_queue->m_command_batch) {
+    if (!cmd_batch) {
         if (from_flush) {
             reset_after_flush();
         }
@@ -100,7 +101,7 @@ void cvk_queue_controller_batch_parameters::
         m_executor_idle_since_last_flush |= m_queue->m_executor->is_idle();
     }
 
-    auto batch_size = m_queue->m_command_batch->batch_size();
+    auto batch_size = cmd_batch->batch_size();
     if (m_last_batch_size == 0) {
         m_last_batch_size = batch_size;
         update_trace_counter();
