@@ -114,7 +114,20 @@ static bool isAdrenoX1_85Device(const uint32_t vendorID,
     return isQualcommDevice(vendorID) && deviceID == AdrenoX1_85DeviceID;
 }
 
+static bool isAlderLakeDevice(const uint32_t deviceID) {
+    // All Alder Lake (ADL-S/P/N) PCI device IDs are 0x46xx.
+    return (deviceID & 0xff00) == 0x4600;
+}
+
+static bool isRaptorLakeDevice(const uint32_t deviceID) {
+    // Raptor Lake desktop and mobile PCI device IDs are 0xa7xx.
+    return (deviceID & 0xff00) == 0xa700;
+}
+
 struct cvk_device_properties_intel : public cvk_device_properties_virtual {
+    explicit cvk_device_properties_intel(const uint32_t deviceID)
+        : m_deviceID(deviceID) {}
+
     std::string vendor() const override final { return "Intel Corporation"; }
     uint32_t max_first_cmd_batch_size() const override final { return 10; }
     uint32_t max_cmd_group_size() const override final { return 1; }
@@ -135,7 +148,12 @@ struct cvk_device_properties_intel : public cvk_device_properties_virtual {
         return "-hack-mul-extended -hack-convert-to-float "
                "-hack-image1d-buffer-bgra";
     }
-    uint32_t preferred_subgroup_size() const override final { return 16; }
+    uint32_t preferred_subgroup_size() const override final {
+        if (isAlderLakeDevice(m_deviceID) || isRaptorLakeDevice(m_deviceID)) {
+            return 16;
+        }
+        return 32;
+    }
     bool bgra_format_not_supported_for_image1d_buffer() const override final {
         return true;
     }
@@ -143,6 +161,9 @@ struct cvk_device_properties_intel : public cvk_device_properties_virtual {
     image_format_set disabled_image_formats() const override final {
         return image_format_set{{CL_RGB, CL_UNORM_SHORT_565}};
     }
+
+private:
+    const uint32_t m_deviceID;
 };
 
 static bool isIntelDevice(const char* name, const uint32_t vendorID) {
@@ -330,7 +351,7 @@ std::unique_ptr<cvk_device_properties> create_cvk_device_properties(
     } else if (isAdrenoX1_85Device(vendorID, deviceID)) {
         RETURN(cvk_device_properties_adreno_x1_85);
     } else if (isIntelDevice(name, vendorID)) {
-        RETURN(cvk_device_properties_intel);
+        RETURN(cvk_device_properties_intel, deviceID);
     } else if (isAMDDevice(name, vendorID)) {
         RETURN(cvk_device_properties_amd);
     } else if (strcmp(name, "Samsung Xclipse 920") == 0) {
