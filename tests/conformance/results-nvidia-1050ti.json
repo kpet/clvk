@@ -11,7 +11,6 @@
   },
   "test-results": {
     "API": {
-      "duration": "00:00:13.748563",
       "has_results": true,
       "results": {
         "binary_create": "pass",
@@ -123,7 +122,6 @@
       "retcode": 1
     },
     "Atomics": {
-      "duration": "00:00:08.425153",
       "has_results": true,
       "results": {
         "atomic_add": "pass",
@@ -143,7 +141,6 @@
       "retcode": 0
     },
     "Basic": {
-      "duration": "00:03:14.456946",
       "has_results": true,
       "results": {
         "arraycopy": "pass",
@@ -267,7 +264,6 @@
       "retcode": 1
     },
     "Buffers": {
-      "duration": "00:04:57.149131",
       "has_results": true,
       "results": {
         "array_info_size": "pass",
@@ -367,7 +363,6 @@
       "retcode": 0
     },
     "C11 Atomics": {
-      "duration": "00:10:37.197696",
       "has_results": true,
       "results": {
         "atomic_compare_exchange_strong": "pass",
@@ -408,7 +403,6 @@
       "retcode": 1
     },
     "Common Functions": {
-      "duration": "00:00:03.905201",
       "has_results": true,
       "results": {
         "clamp": "pass",
@@ -433,7 +427,6 @@
       "retcode": 0
     },
     "Compiler": {
-      "duration": "00:00:29.147781",
       "has_results": true,
       "results": {
         "async_build": "pass",
@@ -506,7 +499,6 @@
       "retcode": 0
     },
     "Compute Info": {
-      "duration": "00:00:00.275205",
       "has_results": true,
       "results": {
         "computeinfo": "pass",
@@ -518,7 +510,6 @@
       "retcode": 1
     },
     "Contractions": {
-      "duration": "00:00:00.769400",
       "has_results": true,
       "results": {
         "contractions_double_0": "pass",
@@ -541,7 +532,6 @@
       "retcode": 0
     },
     "Conversions": {
-      "duration": "00:01:35.273005",
       "has_results": true,
       "results": {
         "conversions": "pass"
@@ -549,7 +539,6 @@
       "retcode": 0
     },
     "Device Partitioning": {
-      "duration": "00:00:00.284207",
       "has_results": true,
       "results": {
         "partition_all": "pass",
@@ -565,7 +554,6 @@
       "retcode": 0
     },
     "Device execution": {
-      "duration": "00:00:00.191662",
       "has_results": true,
       "results": {
         "device_info": "skip",
@@ -584,7 +572,6 @@
       "retcode": 0
     },
     "Device timer": {
-      "duration": "00:00:05.210056",
       "has_results": true,
       "results": {
         "device_and_host_timers": "pass",
@@ -593,7 +580,6 @@
       "retcode": 0
     },
     "Events": {
-      "duration": "00:00:05.890379",
       "has_results": true,
       "results": {
         "callbacks": "pass",
@@ -628,13 +614,11 @@
       "retcode": 0
     },
     "External memory and synchronisation": {
-      "duration": "00:00:00.235188",
       "has_results": false,
       "results": {},
       "retcode": 0
     },
     "Generic Address Space": {
-      "duration": "00:00:00.181068",
       "has_results": true,
       "results": {
         "builtin_functions": "skip",
@@ -662,7 +646,6 @@
       "retcode": 0
     },
     "Geometric Functions": {
-      "duration": "00:00:02.991922",
       "has_results": true,
       "results": {
         "geom_cross": "pass",
@@ -677,7 +660,6 @@
       "retcode": 0
     },
     "Half Ops": {
-      "duration": "00:00:01.135629",
       "has_results": true,
       "results": {
         "roundTrip": "fail",
@@ -697,7 +679,6 @@
       "retcode": 1
     },
     "Images (API Info)": {
-      "duration": "00:00:02.604261",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -709,7 +690,6 @@
       "retcode": 0
     },
     "Images (Kernel Methods)": {
-      "duration": "00:01:36.355387",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -721,7 +701,6 @@
       "retcode": 0
     },
     "Images (Kernel max size)": {
-      "duration": "00:07:46.762297",
       "has_results": true,
       "results": {
         "1D": "skip",
@@ -733,7 +712,6 @@
       "retcode": 0
     },
     "Images (Kernel pitch)": {
-      "duration": "00:29:00.826391",
       "has_results": true,
       "results": {
         "1D": "skip",
@@ -745,7 +723,6 @@
       "retcode": 0
     },
     "Images (Kernel)": {
-      "duration": "00:33:11.574345",
       "has_results": true,
       "results": {
         "1D": "skip",
@@ -757,7 +734,6 @@
       "retcode": 0
     },
     "Images (Samplerless max size)": {
-      "duration": "00:01:02.518806",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -770,7 +746,6 @@
       "retcode": 1
     },
     "Images (Samplerless pitch)": {
-      "duration": "00:01:02.701511",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -783,7 +758,6 @@
       "retcode": 1
     },
     "Images (Samplerless)": {
-      "duration": "00:01:01.585071",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -796,7 +770,6 @@
       "retcode": 1
     },
     "Images (clCopyImage max size)": {
-      "duration": "00:02:24.078141",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -814,7 +787,6 @@
       "retcode": 0
     },
     "Images (clCopyImage small)": {
-      "duration": "00:32:01.551202",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -832,7 +804,6 @@
       "retcode": 0
     },
     "Images (clCopyImage)": {
-      "duration": "00:02:00.759141",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -850,7 +821,6 @@
       "retcode": 0
     },
     "Images (clFillImage max size)": {
-      "duration": "00:01:04.034316",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -862,7 +832,6 @@
       "retcode": 0
     },
     "Images (clFillImage pitch)": {
-      "duration": "00:06:55.362949",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -874,7 +843,6 @@
       "retcode": 0
     },
     "Images (clFillImage)": {
-      "duration": "00:00:38.539826",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -886,7 +854,6 @@
       "retcode": 0
     },
     "Images (clReadWriteImage max size)": {
-      "duration": "00:00:09.440613",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -898,7 +865,6 @@
       "retcode": 0
     },
     "Images (clReadWriteImage pitch)": {
-      "duration": "00:00:05.117396",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -910,7 +876,6 @@
       "retcode": 0
     },
     "Images (clReadWriteImage)": {
-      "duration": "00:00:04.934609",
       "has_results": true,
       "results": {
         "1D": "pass",
@@ -922,7 +887,6 @@
       "retcode": 0
     },
     "Integer Ops": {
-      "duration": "00:02:19.408158",
       "has_results": true,
       "results": {
         "integer_abs": "pass",
@@ -993,7 +957,6 @@
       "retcode": 0
     },
     "Math": {
-      "duration": "00:00:24.783542",
       "has_results": true,
       "results": {
         "acos": "pass",
@@ -1100,7 +1063,6 @@
       "retcode": 0
     },
     "Mem (Host Flags)": {
-      "duration": "00:00:00.282679",
       "has_results": true,
       "results": {
         "mem_host_no_access_buffer": "pass",
@@ -1116,7 +1078,6 @@
       "retcode": 0
     },
     "Multiple Device/Context": {
-      "duration": "00:01:45.208176",
       "has_results": true,
       "results": {
         "context_four_contexts_same_device": "pass",
@@ -1130,7 +1091,6 @@
       "retcode": 0
     },
     "Non-uniform work-group": {
-      "duration": "00:00:15.975344",
       "has_results": true,
       "results": {
         "non_uniform_1d_atomics": "pass",
@@ -1149,7 +1109,6 @@
       "retcode": 0
     },
     "Pipes": {
-      "duration": "00:00:00.185328",
       "has_results": true,
       "results": {
         "pipe_convenience_readwrite_char": "skip",
@@ -1211,7 +1170,6 @@
       "retcode": 0
     },
     "Printf": {
-      "duration": "00:00:04.402451",
       "has_results": true,
       "results": {
         "address_space_0": "fail",
@@ -1290,7 +1248,6 @@
       "retcode": 1
     },
     "Profiling": {
-      "duration": "00:00:06.993772",
       "has_results": true,
       "results": {
         "copy_array": "pass",
@@ -1328,7 +1285,6 @@
       "retcode": 0
     },
     "Relationals": {
-      "duration": "00:00:06.345003",
       "has_results": true,
       "results": {
         "relational_all": "pass",
@@ -1352,13 +1308,11 @@
       "retcode": 0
     },
     "SPIR": {
-      "duration": "00:00:00.324724",
       "has_results": false,
       "results": {},
       "retcode": 0
     },
     "SPIR-V": {
-      "duration": "00:00:10.376979",
       "has_results": true,
       "results": {
         "decorate_aliased": "pass",
@@ -1573,7 +1527,6 @@
       "retcode": 1
     },
     "SVM": {
-      "duration": "00:00:00.188871",
       "has_results": true,
       "results": {
         "svm_allocate_shared_buffer": "skip",
@@ -1594,7 +1547,6 @@
       "retcode": 0
     },
     "Select": {
-      "duration": "00:00:16.451812",
       "has_results": true,
       "results": {
         "select_char_char": "pass",
@@ -1621,7 +1573,6 @@
       "retcode": 0
     },
     "Subgroups": {
-      "duration": "00:00:00.212465",
       "has_results": true,
       "results": {
         "barrier_functions_core": "pass",
@@ -1646,7 +1597,6 @@
       "retcode": 0
     },
     "Thread Dimensions": {
-      "duration": "00:00:37.552855",
       "has_results": true,
       "results": {
         "quick_1d_explicit_local": "pass",
@@ -1659,7 +1609,6 @@
       "retcode": 0
     },
     "Vectors": {
-      "duration": "00:01:16.326353",
       "has_results": true,
       "results": {
         "step_type": "pass",
@@ -1675,7 +1624,6 @@
       "retcode": 1
     },
     "Workgroups": {
-      "duration": "00:00:00.195785",
       "has_results": true,
       "results": {
         "work_group_all": "skip",
@@ -1699,7 +1647,6 @@
       "retcode": 0
     },
     "cl_ext_cxx_for_opencl": {
-      "duration": "00:00:00.219438",
       "has_results": true,
       "results": {
         "cxx_for_opencl_ext": "skip",
@@ -1708,7 +1655,6 @@
       "retcode": 0
     },
     "cl_khr_command_buffer": {
-      "duration": "00:00:00.191704",
       "has_results": true,
       "results": {
         "barrier_wait_list": "skip",
@@ -1758,7 +1704,6 @@
       "retcode": 0
     },
     "cl_khr_semaphore": {
-      "duration": "00:00:00.185980",
       "has_results": true,
       "results": {
         "semaphores_cross_queues_io": "skip",
