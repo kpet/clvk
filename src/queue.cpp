@@ -295,11 +295,14 @@ cl_int cvk_command_queue::end_current_command_batch(bool from_flush) {
     if (!cmd_batch->end()) {
         return CL_OUT_OF_RESOURCES;
     }
-    enqueue_command(cmd_batch.release());
+    enqueue_command(cmd_batch.get());
 
     for (auto& controller : m_controllers) {
-        controller->update_after_end_current_command_batch(from_flush);
+        controller->update_after_end_current_command_batch(cmd_batch.get(),
+                                                           from_flush);
     }
+
+    cmd_batch.release();
 
     batch_enqueued();
     return CL_SUCCESS;
