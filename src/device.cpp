@@ -893,7 +893,7 @@ void cvk_device::build_extension_ils_list() {
             continue;
         }
         cl_name_version extension{};
-        extension.version = CL_MAKE_VERSION(1, 0, 0);
+        extension.version = CL_MAKE_VERSION(0, 0, 0);
         strncpy(extension.name, config_extension.c_str(),
                 CL_NAME_VERSION_MAX_NAME_SIZE - 1);
         m_extensions.push_back(extension);
