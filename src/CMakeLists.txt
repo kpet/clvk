@@ -88,6 +88,11 @@ endif()
 if (NOT MSVC)
 set_source_files_properties(api.cpp PROPERTIES COMPILE_FLAGS
     -Wno-deprecated-declarations)
+CHECK_CXX_COMPILER_FLAG(-frounding-math COMPILER_SUPPORTS_ROUNDING_MATH)
+if (COMPILER_SUPPORTS_ROUNDING_MATH)
+set_source_files_properties(memory.cpp PROPERTIES COMPILE_FLAGS
+    -frounding-math)
+endif()
 endif()
 
 set_property(TARGET OpenCL-objects PROPERTY POSITION_INDEPENDENT_CODE 1)

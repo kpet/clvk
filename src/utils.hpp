@@ -17,7 +17,9 @@
 #include "log.hpp"
 
 #include <cassert>
+#include <cfenv>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -102,3 +104,36 @@ static inline std::string join(const char deliminator,
     }
     return joined_strings;
 }
+
+// Temporarily sets the thread's floating-point rounding mode to `mode` if it
+// differs from the current mode, and restores the previous mode on destruction.
+class cvk_scoped_rounding_mode {
+public:
+    explicit cvk_scoped_rounding_mode(int mode) {
+        int prev_mode = std::fegetround();
+        if (prev_mode < 0) {
+            cvk_warn("Could not get current floating-point rounding mode");
+            return;
+        }
+        if (prev_mode == mode) {
+            return;
+        }
+        if (std::fesetround(mode) != 0) {
+            cvk_warn("Could not set floating-point rounding mode to %d", mode);
+            return;
+        }
+        m_prev_mode = prev_mode;
+    }
+
+    ~cvk_scoped_rounding_mode() {
+        if (m_prev_mode.has_value()) {
+            if (std::fesetround(*m_prev_mode) != 0) {
+                cvk_warn("Could not restore floating-point rounding mode to %d",
+                         *m_prev_mode);
+            }
+        }
+    }
+
+private:
+    std::optional<int> m_prev_mode;
+};
