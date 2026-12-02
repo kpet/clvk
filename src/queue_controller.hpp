@@ -45,11 +45,16 @@ struct cvk_queue_controller_batch_parameters : public cvk_queue_controller {
     void update_after_empty_flush() override final;
 
 private:
+    cl_uint max_first_cmd_batch_size_cap() const;
+    void update_executor_idle_state();
+    void adjust_batch_sizes(cl_uint batch_size, bool from_flush);
+    void clamp_batch_sizes();
+    void reset_after_flush(bool had_batch);
     void update_trace_counter();
-    void reset_after_flush();
 
     cl_uint m_max_cmd_batch_size_limit;
     cl_uint m_max_first_cmd_batch_size_limit;
+    cl_uint m_max_first_cmd_batch_size_upper_limit;
     cl_uint m_max_first_cmd_batch_size_limit_hit;
     cl_uint m_last_batch_size;
     bool m_no_batch_in_flight_since_last_flush;
