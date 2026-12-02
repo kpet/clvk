@@ -194,7 +194,6 @@ def run_conformance_binary(path, results_dir, args):
 
     #print(stdout)
     duration = end - start
-
     has_results = False
     results = {}
 
@@ -335,13 +334,16 @@ def check_reference(results, reference, args):
 
         # Calculate time difference
         if args.compare_duration:
-            refdur = timedelta_from_string(ref['duration']).total_seconds()
-            resdur = timedelta_from_string(res['duration']).total_seconds()
-            timediff = resdur - refdur
-            reltimediff = timediff / refdur
-            duration_threshold = 0.10
-            if abs(reltimediff) > duration_threshold:
-                msgs.append('duration, expected {} (+/- {}%) but got {} ({}%)'.format(refdur, duration_threshold * 100, resdur, reltimediff * 100))
+            if 'duration' not in ref:
+                msgs.append('No reference duration')
+            else:
+                refdur = timedelta_from_string(ref['duration']).total_seconds()
+                resdur = timedelta_from_string(res['duration']).total_seconds()
+                timediff = resdur - refdur
+                reltimediff = timediff / refdur
+                duration_threshold = 0.10
+                if abs(reltimediff) > duration_threshold:
+                    msgs.append('duration, expected {} (+/- {}%) but got {} ({}%)'.format(refdur, duration_threshold * 100, resdur, reltimediff * 100))
 
         # Print differences if any
         if msgs:
@@ -379,12 +381,13 @@ def report(results, args):
             with_results += 1
             result_str = tests_passed_template.format(suite_totals['pass'], suite_totals['total'], suite_totals['skip'])
 
+        duration = status.get('duration')
         line = line_template.format(**{
             'name': name,
             'name-len': len_longest_name,
             'result_str': result_str,
             'result_str-len': len_result_str,
-            'duration': status['duration'],
+            'duration': duration if duration is not None else 'N/A',
         })
 
         all_tests_passing = (suite_totals['pass'] == suite_totals['total']) and has_results
@@ -398,7 +401,8 @@ def report(results, args):
         total += suite_totals['total']
         passed += suite_totals['pass']
         skipped += suite_totals['skip']
-        time += timedelta_from_string(status['duration'])
+        if duration is not None:
+            time += timedelta_from_string(duration)
         if status['retcode'] == 0:
             bin_success += 1
 
@@ -407,7 +411,7 @@ def report(results, args):
         'name-len': len_longest_name,
         'result_str': tests_passed_template.format(passed, total, skipped),
         'result_str-len': len_result_str,
-        'duration': time,
+        'duration': timedelta_to_string(time),
     })
     colour = COLOUR_GREEN if all_suites_passing else COLOUR_RED
     print('-' * len(line))
@@ -472,8 +476,17 @@ def main():
             'test-results': test_results
         }
         if args.save_results:
+            results_to_save = results
+            if not args.compare_duration:
+                results_to_save = dict(results)
+                results_to_save['test-results'] = {
+                    name: dict(status)
+                    for name, status in test_results.items()
+                }
+                for status in results_to_save['test-results'].values():
+                    status.pop('duration', None)
             with open(args.save_results, 'w') as f:
-                json.dump(results, f, indent=2, sort_keys=True, separators=(',', ': '))
+                json.dump(results_to_save, f, indent=2, sort_keys=True, separators=(',', ': '))
     else:
         results = load_json(args.save_results)
 
