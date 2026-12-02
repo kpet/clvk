@@ -12,46 +12,78 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
+
 #include "queue_controller.hpp"
 #include "queue.hpp"
+
+namespace {
+
+constexpr cl_uint kFirstBatchGrowStep = 5;
+constexpr cl_uint kFirstBatchLimitGrowStep = 1;
+constexpr cl_uint kFirstBatchUpperLimitMultiplier = 5;
+constexpr cl_uint kBatchShrinkStep = 2;
+constexpr cl_uint kFirstBatchLimitHitStep = 2;
+constexpr cl_uint kFirstBatchLimitDecreaseThreshold = 8;
+constexpr cl_uint kFirstBatchLimitResetThreshold = 16;
+
+cl_uint saturating_add(cl_uint value, uint64_t delta, cl_uint limit) {
+    return static_cast<cl_uint>(
+        std::min<uint64_t>(static_cast<uint64_t>(value) + delta, limit));
+}
+
+cl_uint saturating_mul(cl_uint value, cl_uint factor, cl_uint limit) {
+    return static_cast<cl_uint>(
+        std::min<uint64_t>(static_cast<uint64_t>(value) * factor, limit));
+}
+
+cl_uint initial_max_first_cmd_batch_size(cvk_command_queue* queue,
+                                         cl_uint max_batch_limit) {
+    return std::min(queue->device()->get_max_first_cmd_batch_size(),
+                    max_batch_limit);
+}
+
+} // namespace
 
 cvk_queue_controller_batch_parameters::cvk_queue_controller_batch_parameters(
     cvk_command_queue* queue)
     : cvk_queue_controller(queue),
       m_max_cmd_batch_size_limit(queue->device()->get_max_cmd_batch_size()),
       m_max_first_cmd_batch_size_limit(
-          queue->device()->get_max_first_cmd_batch_size()),
+          initial_max_first_cmd_batch_size(queue, m_max_cmd_batch_size_limit)),
+      m_max_first_cmd_batch_size_upper_limit(saturating_mul(
+          m_max_first_cmd_batch_size_limit, kFirstBatchUpperLimitMultiplier,
+          m_max_cmd_batch_size_limit)),
       m_max_first_cmd_batch_size_limit_hit(0), m_last_batch_size(0),
       m_no_batch_in_flight_since_last_flush(false),
       m_executor_idle_since_last_flush(false) {
-    TRACE_CNT_VAR_INIT(max_cmd_batch_size_counter,
-                       "clvk-queue_" + std::to_string((uintptr_t)queue) +
-                           "-max_batch_size",
+    const std::string prefix =
+        "clvk-queue_" + std::to_string(reinterpret_cast<uintptr_t>(queue));
+    TRACE_CNT_VAR_INIT(max_cmd_batch_size_counter, prefix + "-max_batch_size",
                        queue->track());
     TRACE_CNT_VAR_INIT(max_first_cmd_batch_size_counter,
-                       "clvk-queue_" + std::to_string((uintptr_t)queue) +
-                           "-max_first_batch_size",
-                       queue->track());
+                       prefix + "-max_first_batch_size", queue->track());
     TRACE_CNT_VAR_INIT(max_first_cmd_batch_size_limit_counter,
-                       "clvk-queue_" + std::to_string((uintptr_t)queue) +
-                           "-max_first_batch_size_limit",
-                       queue->track());
+                       prefix + "-max_first_batch_size_limit", queue->track());
     TRACE_CNT_VAR_INIT(max_first_cmd_batch_size_limit_hit_counter,
-                       "clvk-queue_" + std::to_string((uintptr_t)queue) +
-                           "-max_first_batch_size_limit_hit",
+                       prefix + "-max_first_batch_size_limit_hit",
                        queue->track());
-    TRACE_CNT_VAR_INIT(last_batch_size_counter,
-                       "clvk-queue_" + std::to_string((uintptr_t)queue) +
-                           "-last_batch_size",
+    TRACE_CNT_VAR_INIT(last_batch_size_counter, prefix + "-last_batch_size",
                        queue->track());
 
-    TRACE_CNT(max_cmd_batch_size_counter, queue->m_max_cmd_batch_size);
-    TRACE_CNT(max_first_cmd_batch_size_counter,
-              queue->m_max_first_cmd_batch_size);
-    TRACE_CNT(max_first_cmd_batch_size_limit_counter,
-              m_max_first_cmd_batch_size_limit);
-    TRACE_CNT(max_first_cmd_batch_size_limit_hit_counter, 0);
-    TRACE_CNT(last_batch_size_counter, m_last_batch_size);
+    update_trace_counter();
+}
+
+cl_uint
+cvk_queue_controller_batch_parameters::max_first_cmd_batch_size_cap() const {
+    return std::min(m_queue->m_max_cmd_batch_size,
+                    m_max_first_cmd_batch_size_upper_limit);
+}
+
+void cvk_queue_controller_batch_parameters::update_executor_idle_state() {
+    if (m_queue->m_executor != nullptr) {
+        m_executor_idle_since_last_flush |= m_queue->m_executor->is_idle();
+    }
 }
 
 void cvk_queue_controller_batch_parameters::update_trace_counter() {
@@ -65,14 +97,82 @@ void cvk_queue_controller_batch_parameters::update_trace_counter() {
     TRACE_CNT(last_batch_size_counter, m_last_batch_size);
 }
 
-void cvk_queue_controller_batch_parameters::reset_after_flush() {
-    if (m_queue->m_nb_batch_in_flight > 2 &&
-        !m_no_batch_in_flight_since_last_flush) {
-        // Increase max_cmd_batch_size if there was always batches in flight
-        // since last flush.
-        m_queue->m_max_cmd_batch_size += m_queue->m_nb_batch_in_flight;
+void cvk_queue_controller_batch_parameters::adjust_batch_sizes(
+    cl_uint batch_size, bool from_flush) {
+    auto& max_batch = m_queue->m_max_cmd_batch_size;
+    auto& max_first = m_queue->m_max_first_cmd_batch_size;
+    uint64_t in_flight = m_queue->m_nb_batch_in_flight.load();
+
+    if (!from_flush && in_flight == 0 && batch_size == max_first &&
+        m_last_batch_size == max_first) {
+        // Grow first-batch size when the previous batch drained before
+        // recording completed.
+        cl_uint cap = max_first_cmd_batch_size_cap();
+        m_max_first_cmd_batch_size_limit =
+            saturating_add(max_first, kFirstBatchLimitGrowStep, cap);
+        m_max_first_cmd_batch_size_limit_hit = 0;
+        max_first = saturating_add(max_first, kFirstBatchGrowStep, cap);
+    } else if (!from_flush && in_flight == 0 && batch_size >= max_batch &&
+               max_batch > max_first &&
+               max_batch - max_first >= kBatchShrinkStep) {
+        // Slightly shrink max_batch if the GPU drained right as it filled.
+        max_batch -= kBatchShrinkStep;
+    } else if (!from_flush && in_flight >= 2 && batch_size >= max_batch) {
+        // Double max_batch mid-burst when batches pile up in flight.
+        max_batch = saturating_mul(max_batch, 2, m_max_cmd_batch_size_limit);
+    } else if (in_flight > 0 && m_last_batch_size <= max_first &&
+               m_executor_idle_since_last_flush) {
+        // Shrink first-batch size when starting from idle still keeps GPU busy.
+        if (max_first > 0) {
+            max_first--;
+        }
     }
-    // Reset after flush
+}
+
+void cvk_queue_controller_batch_parameters::clamp_batch_sizes() {
+    auto& max_batch = m_queue->m_max_cmd_batch_size;
+    auto& max_first = m_queue->m_max_first_cmd_batch_size;
+
+    max_batch = std::min(max_batch, m_max_cmd_batch_size_limit);
+
+    if (max_first < m_max_first_cmd_batch_size_limit) {
+        m_max_first_cmd_batch_size_limit_hit += kFirstBatchLimitHitStep;
+        if (m_max_first_cmd_batch_size_limit_hit >
+                kFirstBatchLimitDecreaseThreshold &&
+            m_max_first_cmd_batch_size_limit > 1) {
+            m_max_first_cmd_batch_size_limit_hit = 0;
+            m_max_first_cmd_batch_size_limit--;
+        } else if (m_max_first_cmd_batch_size_limit_hit >
+                       kFirstBatchLimitResetThreshold &&
+                   m_max_first_cmd_batch_size_limit == 1) {
+            m_max_first_cmd_batch_size_limit_hit = 0;
+            m_max_first_cmd_batch_size_limit = initial_max_first_cmd_batch_size(
+                m_queue, m_max_cmd_batch_size_limit);
+            max_first = m_max_first_cmd_batch_size_limit;
+        } else {
+            max_first = m_max_first_cmd_batch_size_limit;
+        }
+    }
+
+    max_first = std::min(max_first, max_first_cmd_batch_size_cap());
+}
+
+void cvk_queue_controller_batch_parameters::reset_after_flush(bool had_batch) {
+    if (had_batch || m_last_batch_size != 0) {
+        update_executor_idle_state();
+        if (m_queue->m_executor != nullptr &&
+            !m_executor_idle_since_last_flush &&
+            m_max_first_cmd_batch_size_limit_hit > 0) {
+            m_max_first_cmd_batch_size_limit_hit--;
+        }
+        uint64_t in_flight = m_queue->m_nb_batch_in_flight.load();
+        if (in_flight > 2 && !m_no_batch_in_flight_since_last_flush) {
+            m_queue->m_max_cmd_batch_size =
+                saturating_add(m_queue->m_max_cmd_batch_size, in_flight,
+                               m_max_cmd_batch_size_limit);
+        }
+    }
+
     m_last_batch_size = 0;
     m_no_batch_in_flight_since_last_flush = false;
     m_executor_idle_since_last_flush = false;
@@ -80,7 +180,7 @@ void cvk_queue_controller_batch_parameters::reset_after_flush() {
 
 void cvk_queue_controller_batch_parameters::update_after_empty_flush() {
     TRACE_FUNCTION();
-    reset_after_flush();
+    reset_after_flush(false);
     update_trace_counter();
 }
 
@@ -90,101 +190,34 @@ void cvk_queue_controller_batch_parameters::
     TRACE_FUNCTION();
     if (!cmd_batch) {
         if (from_flush) {
-            reset_after_flush();
+            reset_after_flush(false);
         }
         update_trace_counter();
         return;
     }
 
-    // update m_executor_idle_since_last_flush
-    if (m_queue->m_executor != nullptr) {
-        m_executor_idle_since_last_flush |= m_queue->m_executor->is_idle();
-    }
+    update_executor_idle_state();
 
-    auto batch_size = cmd_batch->batch_size();
+    cl_uint batch_size = cmd_batch->batch_size();
     if (m_last_batch_size == 0) {
-        m_last_batch_size = batch_size;
+        if (from_flush) {
+            reset_after_flush(true);
+        } else {
+            m_last_batch_size = batch_size;
+        }
         update_trace_counter();
         return;
     }
 
-    // update m_no_batch_in_flight_since_last_flush
-    // It needs to be after m_last_batch_size is first initialized as we do not
-    // care of what is happening before the first batch.
     m_no_batch_in_flight_since_last_flush |= m_queue->m_nb_batch_in_flight == 0;
-
-    if (m_queue->m_nb_batch_in_flight == 0 &&
-        m_last_batch_size == m_queue->m_max_first_cmd_batch_size) {
-        // Nothing in flight and we flush because of first_cmd_batch_size
-        // reached. It should only happen the first time. Otherwise it means
-        // that our batches were too small to have the time to enqueue. Let's
-        // increase the first_cmd_batch_size_limit, reset the
-        // first_cmd_batch_size_limit_hit, increase first_cmd_batch_size to
-        // create bigger batch, and reset max_cmd_batch_size to make many small
-        // (size of first) batches to begin with.
-        m_max_first_cmd_batch_size_limit =
-            m_queue->m_max_first_cmd_batch_size + 1;
-        m_max_first_cmd_batch_size_limit_hit = 0;
-        m_queue->m_max_first_cmd_batch_size += 5;
-        m_queue->m_max_cmd_batch_size = m_queue->m_max_first_cmd_batch_size;
-    } else if (m_queue->m_nb_batch_in_flight == 0 &&
-               m_queue->m_max_cmd_batch_size >=
-                   m_queue->m_max_first_cmd_batch_size + 2) {
-        // Nothing in flight and we flush because of either a flush or
-        // max_cmd_batch_size has been reached. Decrease max_cmd_batch_size if
-        // it does not go under max_first_cmd_batch_size to try to create batch
-        // before the end of the first batch.
-        m_queue->m_max_cmd_batch_size -= 2;
-    } else if (m_queue->m_nb_batch_in_flight > 0 &&
-               m_last_batch_size <= m_queue->m_max_first_cmd_batch_size &&
-               m_executor_idle_since_last_flush) {
-        // Commands in flight and the last batch was smaller that
-        // max_first_cmd_batch_size and the executor has been idle. Make smaller
-        // first batch to try to reduce the latency.
-        m_queue->m_max_first_cmd_batch_size -= 1;
-    }
+    adjust_batch_sizes(batch_size, from_flush);
 
     if (from_flush) {
-        if (!m_executor_idle_since_last_flush &&
-            m_max_first_cmd_batch_size_limit_hit > 0) {
-            // Executor has always been busy.
-            // Decrease limit_hot to avoid first batch to decrease when we can
-            // keep it as big as possible.
-            m_max_first_cmd_batch_size_limit_hit--;
-        }
-        reset_after_flush();
+        reset_after_flush(true);
     } else {
         m_last_batch_size = batch_size;
     }
 
-    // Do not increate m_max_cmd_batch_size over the initial value
-    if (m_queue->m_max_cmd_batch_size > m_max_cmd_batch_size_limit) {
-        m_queue->m_max_cmd_batch_size = m_max_cmd_batch_size_limit;
-    }
-    // Do not decrease m_max_first_cmd_batch_size under the limit.
-    if (m_queue->m_max_first_cmd_batch_size <
-        m_max_first_cmd_batch_size_limit) {
-        m_max_first_cmd_batch_size_limit_hit += 2;
-        if (m_max_first_cmd_batch_size_limit_hit > 8 &&
-            m_max_first_cmd_batch_size_limit > 1) {
-            // Too many hit, reset limit hit and decrease limit
-            m_max_first_cmd_batch_size_limit_hit = 0;
-            m_max_first_cmd_batch_size_limit--;
-        } else if (m_max_first_cmd_batch_size_limit_hit > 16 &&
-                   m_max_first_cmd_batch_size_limit == 1) {
-            // Too many hit with limit at minimum, we might have end up in a
-            // corner case, let's reset limit to initial value
-            m_max_first_cmd_batch_size_limit_hit = 0;
-            m_max_first_cmd_batch_size_limit =
-                m_queue->device()->get_max_first_cmd_batch_size();
-        } else {
-            m_queue->m_max_first_cmd_batch_size =
-                m_max_first_cmd_batch_size_limit;
-        }
-    }
-    // max_first_cmd_batch_size should not get bigger than max_cmd_batch_size.
-    if (m_queue->m_max_cmd_batch_size < m_queue->m_max_first_cmd_batch_size) {
-        m_queue->m_max_first_cmd_batch_size = m_queue->m_max_cmd_batch_size;
-    }
+    clamp_batch_sizes();
     update_trace_counter();
 }
