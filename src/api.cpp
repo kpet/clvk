@@ -1971,6 +1971,29 @@ static cl_int cvk_parse_mem_properties(const cvk_context* context,
             }
             props.push_back(*p); // CL_MEM_DEVICE_HANDLE_LIST_END_KHR
             p++;
+        } else if (key ==
+                   CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR) {
+            if (ext_mem_info.is_external()) {
+                return CL_INVALID_PROPERTY;
+            }
+            if (!context->device()
+                     ->platform()
+                     ->supports_external_memory_import_handle_type(key) &&
+                !context->device()->supports_external_memory_import_handle_type(
+                    key)) {
+                return CL_INVALID_PROPERTY;
+            }
+            cl_mem_properties value = *(p + 1);
+            void* handle = reinterpret_cast<void*>(value);
+            if (handle == nullptr) {
+                return CL_INVALID_PROPERTY;
+            }
+            ext_mem_info.handle_type =
+                static_cast<cl_external_memory_handle_type_khr>(key);
+            ext_mem_info.handle = handle;
+            props.push_back(key);
+            props.push_back(value);
+            p += 2;
         } else {
             return CL_INVALID_PROPERTY;
         }
@@ -2037,6 +2060,33 @@ static cl_mem CLVK_API_CALL cvk_create_buffer_with_properties(
             *errcode_ret = CL_INVALID_HOST_PTR;
             return nullptr;
         }
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+        if (ext_mem_info.handle_type ==
+            CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR) {
+            if (size != 0) {
+                *errcode_ret = CL_INVALID_BUFFER_SIZE;
+                return nullptr;
+            }
+            auto* ahb = static_cast<AHardwareBuffer*>(ext_mem_info.handle);
+            AHardwareBuffer_Desc ahb_desc;
+            AHardwareBuffer_describe(ahb, &ahb_desc);
+            if (ahb_desc.format != AHARDWAREBUFFER_FORMAT_BLOB) {
+                *errcode_ret = CL_INVALID_OPERATION;
+                return nullptr;
+            }
+            size = ahb_desc.width;
+            if ((size == 0) || (!ctx->is_mem_alloc_size_valid(size))) {
+                *errcode_ret = CL_INVALID_BUFFER_SIZE;
+                return nullptr;
+            }
+            if (ahb_desc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT) {
+                cvk_error_fn(
+                    "Protected AHardwareBuffer buffers are not supported");
+                *errcode_ret = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+                return nullptr;
+            }
+        }
+#endif
     } else {
         // Validate size
         // TODO CL_INVALID_BUFFER_SIZE if CL_MEM_USE_HOST_PTR is set in flags
@@ -5210,6 +5260,50 @@ cl_mem cvk_create_image(cl_context context, const cl_mem_properties* properties,
             *errcode_ret = CL_INVALID_HOST_PTR;
             return nullptr;
         }
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+        if (ext_mem_info.handle_type ==
+            CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR) {
+            if (image_format != nullptr) {
+                *errcode_ret = CL_INVALID_IMAGE_FORMAT_DESCRIPTOR;
+                return nullptr;
+            }
+            if (image_desc != nullptr) {
+                *errcode_ret = CL_INVALID_IMAGE_DESCRIPTOR;
+                return nullptr;
+            }
+
+            auto* ahb = static_cast<AHardwareBuffer*>(ext_mem_info.handle);
+            AHardwareBuffer_Desc ahb_desc;
+            AHardwareBuffer_describe(ahb, &ahb_desc);
+
+            cl_image_format inferred_format = {};
+            if (!ahb_format_to_cl_image_format(ahb_desc.format,
+                                               &inferred_format)) {
+                *errcode_ret = CL_IMAGE_FORMAT_NOT_SUPPORTED;
+                return nullptr;
+            }
+
+            if (ahb_desc.width == 0 || ahb_desc.height == 0 ||
+                ahb_desc.layers == 0) {
+                *errcode_ret = CL_INVALID_IMAGE_SIZE;
+                return nullptr;
+            }
+
+            cl_image_desc inferred_desc = {};
+            inferred_desc.image_type = (ahb_desc.layers > 1)
+                                           ? CL_MEM_OBJECT_IMAGE2D_ARRAY
+                                           : CL_MEM_OBJECT_IMAGE2D;
+            inferred_desc.image_width = ahb_desc.width;
+            inferred_desc.image_height = ahb_desc.height;
+            inferred_desc.image_depth = 0;
+            inferred_desc.image_array_size =
+                (ahb_desc.layers > 1) ? ahb_desc.layers : 0;
+
+            return cvk_image::create(
+                ctx, flags, &inferred_desc, &inferred_format, nullptr,
+                std::move(props), errcode_ret, std::move(ext_mem_info));
+        }
+#endif
     }
 
     if (image_format == nullptr) {

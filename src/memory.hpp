@@ -50,6 +50,11 @@ struct cvk_memory_allocation {
         if (m_memory != VK_NULL_HANDLE) {
             vkFreeMemory(m_device, m_memory, nullptr);
         }
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+        if (m_ahb != nullptr) {
+            AHardwareBuffer_release(m_ahb);
+        }
+#endif
     }
 
     VkResult allocate(bool physical_addressing) {
@@ -66,6 +71,57 @@ struct cvk_memory_allocation {
 
         return vkAllocateMemory(m_device, &memoryAllocateInfo, 0, &m_memory);
     }
+
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    VkResult allocate_from_ahb(AHardwareBuffer* ahb, VkImage dedicated_image,
+                               VkBuffer dedicated_buffer,
+                               bool physical_addressing) {
+        void* pNext = nullptr;
+
+        VkImportAndroidHardwareBufferInfoANDROID importInfo = {
+            VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
+            pNext,
+            ahb,
+        };
+        pNext = &importInfo;
+
+        VkMemoryDedicatedAllocateInfo dedicatedInfo = {
+            VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            pNext,
+            dedicated_image,
+            dedicated_buffer,
+        };
+        if (dedicated_image != VK_NULL_HANDLE ||
+            dedicated_buffer != VK_NULL_HANDLE) {
+            pNext = &dedicatedInfo;
+        }
+
+        VkMemoryAllocateFlagsInfo flagsInfo = {
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            pNext,
+            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+            0,
+        };
+        if (physical_addressing) {
+            pNext = &flagsInfo;
+        }
+
+        const VkMemoryAllocateInfo memoryAllocateInfo = {
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            pNext,
+            m_size,
+            m_memory_type_index,
+        };
+
+        VkResult res =
+            vkAllocateMemory(m_device, &memoryAllocateInfo, nullptr, &m_memory);
+        if (res == VK_SUCCESS) {
+            AHardwareBuffer_acquire(ahb);
+            m_ahb = ahb;
+        }
+        return res;
+    }
+#endif
 
     void invalidate(VkDeviceSize offset, VkDeviceSize size) {
         if (!m_coherent && size > 0) {
@@ -165,6 +221,9 @@ private:
     bool m_keep_mapping;
     VkDeviceSize m_non_coherent_atom_size;
     void* m_map_ptr;
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    AHardwareBuffer* m_ahb = nullptr;
+#endif
 };
 
 using cvk_mem_callback_pointer_type = void(CL_CALLBACK*)(cl_mem mem,

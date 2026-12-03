@@ -77,6 +77,7 @@ add_library(OpenCL-objects OBJECT
   exports.map
 )
 target_link_libraries(OpenCL-objects clvk-config-definitions)
+target_compile_definitions(OpenCL-objects PUBLIC CL_ENABLE_BETA_EXTENSIONS)
 
 if (CLVK_UNIT_TESTING)
    target_compile_definitions(OpenCL-objects PUBLIC CLVK_UNIT_TESTING_ENABLED)
@@ -156,6 +157,12 @@ endif()
 
 if (ANDROID)
   set(OpenCL-dependencies ${OpenCL-dependencies} log)
+  if (ANDROID_PLATFORM_LEVEL GREATER_EQUAL 26 OR
+      (NOT DEFINED ANDROID_PLATFORM_LEVEL AND
+       CMAKE_SYSTEM_VERSION GREATER_EQUAL 26))
+    target_compile_definitions(OpenCL-objects PRIVATE VK_USE_PLATFORM_ANDROID_KHR)
+    set(OpenCL-dependencies ${OpenCL-dependencies} nativewindow)
+  endif()
 endif()
 
 

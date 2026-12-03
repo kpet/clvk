@@ -423,6 +423,29 @@ bool cvk_device::init_extensions() {
             VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME);
     }
 
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    if (m_properties.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
+        bool has_ahb = false;
+        bool has_foreign_queue = false;
+        for (size_t i = 0; i < numext; i++) {
+            if (!strcmp(
+                    VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+                    extensions[i].extensionName)) {
+                has_ahb = true;
+            } else if (!strcmp(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+                               extensions[i].extensionName)) {
+                has_foreign_queue = true;
+            }
+        }
+        if (has_ahb && has_foreign_queue) {
+            desired_extensions.push_back(
+                VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+            desired_extensions.push_back(
+                VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+        }
+    }
+#endif
+
     for (size_t i = 0; i < numext; i++) {
         cvk_info("  %s, spec version %u", extensions[i].extensionName,
                  extensions[i].specVersion);
@@ -598,6 +621,13 @@ void cvk_device::init_command_pointers(VkInstance instance) {
         m_vkfns.vkGetBufferDeviceAddressKHR =
             GET_INSTANCE_PROC(instance, vkGetBufferDeviceAddressKHR);
     }
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    if (is_vulkan_extension_enabled(
+            VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME)) {
+        m_vkfns.vkGetAndroidHardwareBufferPropertiesANDROID = GET_INSTANCE_PROC(
+            instance, vkGetAndroidHardwareBufferPropertiesANDROID);
+    }
+#endif
 }
 
 void cvk_device::init_compiler_options() {
@@ -887,6 +917,23 @@ void cvk_device::build_extension_ils_list() {
             MAKE_NAME_VERSION(1, 0, 0, CL_EXT_FLOAT_ATOMICS_EXTENSION_NAME));
     }
 
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    if (m_properties.apiVersion >= VK_MAKE_VERSION(1, 1, 0) &&
+        is_vulkan_extension_enabled(
+            VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) &&
+        is_vulkan_extension_enabled(
+            VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME) &&
+        m_vkfns.vkGetAndroidHardwareBufferPropertiesANDROID != nullptr) {
+        m_external_memory_import_handle_types.push_back(
+            CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR);
+        m_extensions.push_back(
+            MAKE_NAME_VERSION(1, 0, 1, CL_KHR_EXTERNAL_MEMORY_EXTENSION_NAME));
+        m_extensions.push_back(MAKE_NAME_VERSION(
+            0, 9, 2,
+            CL_KHR_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME));
+    }
+#endif
+
     auto config_extensions = config.device_extensions();
     for (auto& config_extension : config_extensions) {
         if (is_extension_enabled(config_extension.c_str())) {
@@ -917,6 +964,23 @@ void cvk_device::build_extension_ils_list() {
         if (strcmp(config_extension_masked.c_str(),
                    CL_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) == 0) {
             m_external_memory_import_handle_types.clear();
+            erase_extension(
+                CL_KHR_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+        }
+        if (strcmp(
+                config_extension_masked.c_str(),
+                CL_KHR_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) ==
+            0) {
+            auto it = std::find(
+                m_external_memory_import_handle_types.begin(),
+                m_external_memory_import_handle_types.end(),
+                CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR);
+            if (it != m_external_memory_import_handle_types.end()) {
+                m_external_memory_import_handle_types.erase(it);
+            }
+            if (m_external_memory_import_handle_types.empty()) {
+                erase_extension(CL_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+            }
         }
         erase_extension(config_extension_masked.c_str());
     }

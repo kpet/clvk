@@ -202,3 +202,31 @@ bool cl_image_format_to_vulkan_format(cl_image_format clformat,
 
     return true;
 }
+
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+bool ahb_format_to_cl_image_format(uint32_t ahb_format,
+                                   cl_image_format* clformat) {
+    switch (ahb_format) {
+    case AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM:
+        *clformat = {CL_RGBA, CL_UNORM_INT8};
+        return true;
+    case AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM:
+        *clformat = {CL_RGB, CL_UNORM_SHORT_565};
+        return true;
+    case AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT:
+        *clformat = {CL_RGBA, CL_HALF_FLOAT};
+        return true;
+    case AHARDWAREBUFFER_FORMAT_R8_UNORM:
+        *clformat = {CL_R, CL_UNORM_INT8};
+        return true;
+    case AHARDWAREBUFFER_FORMAT_R16_UINT:
+        *clformat = {CL_R, CL_UNSIGNED_INT16};
+        return true;
+    case AHARDWAREBUFFER_FORMAT_R16G16_UINT:
+        *clformat = {CL_RG, CL_UNSIGNED_INT16};
+        return true;
+    default:
+        return false;
+    }
+}
+#endif

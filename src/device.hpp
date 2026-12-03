@@ -36,6 +36,10 @@
 struct cvk_vulkan_extension_functions {
     PFN_vkGetCalibratedTimestampsEXT vkGetCalibratedTimestampsEXT;
     PFN_vkGetBufferDeviceAddressKHR vkGetBufferDeviceAddressKHR;
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID
+        vkGetAndroidHardwareBufferPropertiesANDROID;
+#endif
 };
 
 #define MAKE_NAME_VERSION(major, minor, patch, name)                           \
@@ -243,6 +247,48 @@ struct cvk_device : public _cl_device_id,
         ret.memory_coherent = memory_index_is_coherent(ret.memory_type_index);
         ret.memory_host_visible =
             memory_index_is_host_visible(ret.memory_type_index);
+
+        return ret;
+    }
+
+    CHECK_RETURN allocation_parameters select_memory_for_external_buffer(
+        VkDeviceSize allocation_size, uint32_t valid_memory_type_bits) const {
+        uint32_t index = memory_type_index_for_buffer(valid_memory_type_bits);
+        if (index == VK_MAX_MEMORY_TYPES) {
+            index = memory_type_index_for_resource(
+                valid_memory_type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+        }
+        if (index == VK_MAX_MEMORY_TYPES) {
+            index = memory_type_index_for_resource(
+                valid_memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        }
+        if (index == VK_MAX_MEMORY_TYPES) {
+            index =
+                memory_type_index_for_resource(valid_memory_type_bits, 0, 0);
+        }
+
+        allocation_parameters ret;
+        ret.size = allocation_size;
+        ret.memory_type_index = index;
+        ret.memory_coherent = memory_index_is_coherent(index);
+        ret.memory_host_visible = memory_index_is_host_visible(index);
+
+        return ret;
+    }
+
+    CHECK_RETURN allocation_parameters select_memory_for_external_image(
+        VkDeviceSize allocation_size, uint32_t valid_memory_type_bits) const {
+        uint32_t index = memory_type_index_for_image(valid_memory_type_bits);
+        if (index == VK_MAX_MEMORY_TYPES) {
+            index =
+                memory_type_index_for_resource(valid_memory_type_bits, 0, 0);
+        }
+
+        allocation_parameters ret;
+        ret.size = allocation_size;
+        ret.memory_type_index = index;
+        ret.memory_coherent = memory_index_is_coherent(index);
+        ret.memory_host_visible = memory_index_is_host_visible(index);
 
         return ret;
     }
@@ -1048,6 +1094,12 @@ struct cvk_platform : public _cl_platform_id,
         if (!m_external_memory_import_handle_types.empty()) {
             m_extensions.push_back(MAKE_NAME_VERSION(
                 1, 0, 1, CL_KHR_EXTERNAL_MEMORY_EXTENSION_NAME));
+            if (supports_external_memory_import_handle_type(
+                    CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR)) {
+                m_extensions.push_back(MAKE_NAME_VERSION(
+                    0, 9, 2,
+                    CL_KHR_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME));
+            }
         }
 
         m_extension_string.clear();

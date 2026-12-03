@@ -19,6 +19,12 @@
 
 #include <vulkan/vulkan.h>
 
+#if defined(__ANDROID__) && __ANDROID_API__ >= 26 &&                           \
+    defined(VK_USE_PLATFORM_ANDROID_KHR)
+#define CLVK_ENABLE_ANDROID_HARDWARE_BUFFER 1
+#include <android/hardware_buffer.h>
+#endif
+
 #include "tracing.hpp"
 #include "utils.hpp"
 

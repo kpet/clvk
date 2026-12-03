@@ -39,6 +39,14 @@ target_include_directories(api_tests SYSTEM BEFORE PRIVATE
 
 target_link_libraries(api_tests SPIRV-Tools)
 
+if (ANDROID)
+  if (ANDROID_PLATFORM_LEVEL GREATER_EQUAL 26 OR
+      (NOT DEFINED ANDROID_PLATFORM_LEVEL AND
+       CMAKE_SYSTEM_VERSION GREATER_EQUAL 26))
+    target_link_libraries(api_tests nativewindow)
+  endif()
+endif()
+
 if (${CLVK_VULKAN_IMPLEMENTATION} STREQUAL swiftshader)
   add_definitions(-DUSING_SWIFTSHADER)
 endif()
