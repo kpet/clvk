@@ -23,6 +23,14 @@
 #include "objects.hpp"
 #include "utils.hpp"
 
+struct cvk_external_memory_info {
+    cl_external_memory_handle_type_khr handle_type = 0;
+    void* handle = nullptr;
+    std::vector<cvk_device*> devices;
+
+    bool is_external() const { return handle_type != 0; }
+};
+
 struct cvk_memory_allocation {
 
     cvk_memory_allocation(VkDevice dev, VkDeviceSize size, uint32_t type_index,
@@ -204,10 +212,13 @@ struct cvk_mem : public _cl_mem, api_object<object_magic::memory_object> {
     cvk_mem(cvk_context* ctx, cl_mem_flags flags, size_t size, void* host_ptr,
             cvk_mem* parent, size_t parent_offset,
             std::vector<cl_mem_properties>&& properties,
-            cl_mem_object_type type)
+            cl_mem_object_type type,
+            cvk_external_memory_info&& ext_mem_info = {})
         : api_object(ctx), m_type(type), m_flags(flags), m_map_count(0),
-          m_map_ptr(nullptr), m_properties(std::move(properties)), m_size(size),
-          m_host_ptr(host_ptr), m_parent(parent),
+          m_map_ptr(nullptr), m_properties(std::move(properties)),
+          m_external_memory_handle_type(ext_mem_info.handle_type),
+          m_external_memory_devices(std::move(ext_mem_info.devices)),
+          m_size(size), m_host_ptr(host_ptr), m_parent(parent),
           m_parent_offset(parent_offset) {
 
         if (m_parent != nullptr) {
@@ -256,6 +267,20 @@ struct cvk_mem : public _cl_mem, api_object<object_magic::memory_object> {
     cl_mem_flags flags() const { return m_flags; }
     const std::vector<cl_mem_properties>& properties() const {
         return m_properties;
+    }
+    bool is_external_memory() const {
+        return m_external_memory_handle_type != 0;
+    }
+    cl_external_memory_handle_type_khr external_memory_handle_type() const {
+        return m_external_memory_handle_type;
+    }
+    bool can_be_used_with_device(const cvk_device* device) const {
+        if (m_external_memory_devices.empty()) {
+            return m_context->has_device(device);
+        }
+        return std::find(m_external_memory_devices.begin(),
+                         m_external_memory_devices.end(),
+                         device) != m_external_memory_devices.end();
     }
     bool is_host_visible() const {
         auto mem = memory();
@@ -397,6 +422,8 @@ private:
     std::mutex m_callbacks_lock;
     std::vector<cvk_mem_callback> m_callbacks;
     std::vector<cl_mem_properties> m_properties;
+    cl_external_memory_handle_type_khr m_external_memory_handle_type;
+    std::vector<cvk_device*> m_external_memory_devices;
 
 protected:
     size_t m_size;
@@ -440,9 +467,11 @@ struct cvk_buffer : public cvk_mem {
 
     cvk_buffer(cvk_context* ctx, cl_mem_flags flags, size_t size,
                void* host_ptr, cvk_mem* parent, size_t parent_offset,
-               std::vector<cl_mem_properties>&& properties)
+               std::vector<cl_mem_properties>&& properties,
+               cvk_external_memory_info&& ext_mem_info = {})
         : cvk_mem(ctx, flags, size, host_ptr, parent, parent_offset,
-                  std::move(properties), CL_MEM_OBJECT_BUFFER),
+                  std::move(properties), CL_MEM_OBJECT_BUFFER,
+                  std::move(ext_mem_info)),
           m_buffer(VK_NULL_HANDLE) {
         // Buffers currently do not require any asynchronous initialisation
         m_init_tracker.set_state(cvk_mem_init_state::completed);
@@ -463,8 +492,9 @@ struct cvk_buffer : public cvk_mem {
     }
 
     static std::unique_ptr<cvk_buffer>
-    create(cvk_context* context, cl_mem_flags, size_t size, void* host_ptr,
-           std::vector<cl_mem_properties>&& properties, cl_int* errcode_ret);
+    create(cvk_context* context, cl_mem_flags flags, size_t size,
+           void* host_ptr, std::vector<cl_mem_properties>&& properties,
+           cl_int* errcode_ret, cvk_external_memory_info&& ext_mem_info = {});
     cvk_mem* create_subbuffer(cl_mem_flags, size_t origin, size_t size);
 
     VkBufferUsageFlags prepare_usage_flags() {
@@ -626,7 +656,7 @@ struct cvk_buffer : public cvk_mem {
     }
 
 private:
-    bool init();
+    bool init(void* external_memory_handle);
 
     VkBuffer m_buffer;
     std::unordered_map<void*, cvk_buffer_mapping> m_mappings;
@@ -707,18 +737,19 @@ struct cvk_image : public cvk_mem {
 
     cvk_image(cvk_context* ctx, cl_mem_flags flags, const cl_image_desc* desc,
               const cl_image_format* format, void* host_ptr,
-              std::vector<cl_mem_properties>&& properties)
+              std::vector<cl_mem_properties>&& properties,
+              cvk_external_memory_info&& ext_mem_info = {})
         : cvk_mem(ctx, flags, /* FIXME size */ 0, host_ptr,
                   /* FIXME parent */ nullptr,
                   /* FIXME parent_offset */ 0, std::move(properties),
-                  desc->image_type),
+                  desc->image_type, std::move(ext_mem_info)),
           m_desc(*desc), m_format(*format), m_image(VK_NULL_HANDLE),
           m_sampled_view(VK_NULL_HANDLE), m_storage_view(VK_NULL_HANDLE),
           m_buffer_view(VK_NULL_HANDLE) {
         // All images require asynchronous initialiation for the initial
         // layout transition (and copy/use host ptr init) apart from
-        // those backed by a texel buffer
-        if (is_backed_by_buffer_view()) {
+        // those backed by a texel buffer or imported from external memory
+        if (is_backed_by_buffer_view() || is_external_memory()) {
             m_init_tracker.set_state(cvk_mem_init_state::completed);
         } else {
             m_init_tracker.set_state(cvk_mem_init_state::required);
@@ -765,7 +796,8 @@ struct cvk_image : public cvk_mem {
                              const cl_image_desc* desc,
                              const cl_image_format* format, void* host_ptr,
                              std::vector<cl_mem_properties>&& properties,
-                             cl_int* errcode_ret);
+                             cl_int* errcode_ret,
+                             cvk_external_memory_info&& ext_mem_info = {});
 
     bool is_backed_by_buffer_view() const {
         return type() == CL_MEM_OBJECT_IMAGE1D_BUFFER;
@@ -958,9 +990,9 @@ struct cvk_image : public cvk_mem {
                               size_t* size_ret) const;
 
 private:
-    cl_int init_vulkan_image();
+    cl_int init_vulkan_image(void* external_memory_handle);
     cl_int init_vulkan_texel_buffer();
-    cl_int init();
+    cl_int init(void* external_memory_handle);
 
     size_t num_channels() const {
         switch (m_format.image_channel_order) {

@@ -330,6 +330,13 @@ cl_int CLVK_API_CALL clGetPlatformInfo(cl_platform_id platform,
         copy_ptr = &val_ulong;
         size_ret = sizeof(val_ulong);
         break;
+    case CL_PLATFORM_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR:
+        if (!plat->external_memory_import_handle_types().empty()) {
+            copy_ptr = plat->external_memory_import_handle_types().data();
+            size_ret = plat->external_memory_import_handle_types().size() *
+                       sizeof(cl_external_memory_handle_type_khr);
+        }
+        break;
     default:
         ret = CL_INVALID_VALUE;
         break;
@@ -365,6 +372,8 @@ static const std::unordered_map<std::string, void*> gExtensionEntrypoints = {
     EXTENSION_ENTRYPOINT(clGetSemaphoreInfoKHR),
     EXTENSION_ENTRYPOINT(clRetainSemaphoreKHR),
     EXTENSION_ENTRYPOINT(clReleaseSemaphoreKHR),
+    EXTENSION_ENTRYPOINT(clEnqueueAcquireExternalMemObjectsKHR),
+    EXTENSION_ENTRYPOINT(clEnqueueReleaseExternalMemObjectsKHR),
 #undef EXTENSION_ENTRYPOINT
 #undef FUNC_PTR
 };
@@ -1026,6 +1035,17 @@ cl_int CLVK_API_CALL clGetDeviceInfo(cl_device_id dev,
         } else {
             ret = CL_INVALID_VALUE;
         }
+        break;
+    case CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR:
+        if (!device->external_memory_import_handle_types().empty()) {
+            copy_ptr = device->external_memory_import_handle_types().data();
+            size_ret = device->external_memory_import_handle_types().size() *
+                       sizeof(cl_external_memory_handle_type_khr);
+        }
+        break;
+    case CL_DEVICE_EXTERNAL_MEMORY_IMPORT_ASSUME_LINEAR_IMAGES_HANDLE_TYPES_KHR:
+        copy_ptr = nullptr;
+        size_ret = 0;
         break;
     default:
         ret = CL_INVALID_VALUE;
@@ -1870,6 +1890,117 @@ cl_int CLVK_API_CALL clSetCommandQueueProperty(
 }
 
 // Memory Object APIs
+static cl_int cvk_validate_mem_flags(cl_mem_flags flags,
+                                     bool is_external_memory) {
+    if ((flags & CL_MEM_READ_WRITE) && (flags & CL_MEM_WRITE_ONLY)) {
+        return CL_INVALID_VALUE;
+    }
+    if ((flags & CL_MEM_READ_ONLY) &&
+        (flags & (CL_MEM_WRITE_ONLY | CL_MEM_READ_WRITE))) {
+        return CL_INVALID_VALUE;
+    }
+    if ((flags & (CL_MEM_ALLOC_HOST_PTR | CL_MEM_COPY_HOST_PTR)) &&
+        (flags & CL_MEM_USE_HOST_PTR)) {
+        return CL_INVALID_VALUE;
+    }
+    if ((flags & CL_MEM_HOST_READ_ONLY) && (flags & CL_MEM_HOST_WRITE_ONLY)) {
+        return CL_INVALID_VALUE;
+    }
+    if ((flags & CL_MEM_HOST_NO_ACCESS) &&
+        (flags & (CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_WRITE_ONLY))) {
+        return CL_INVALID_VALUE;
+    }
+    if (is_external_memory &&
+        (flags & (CL_MEM_USE_HOST_PTR | CL_MEM_ALLOC_HOST_PTR |
+                  CL_MEM_COPY_HOST_PTR))) {
+        return CL_INVALID_VALUE;
+    }
+    return CL_SUCCESS;
+}
+
+static cl_int cvk_parse_mem_properties(const cvk_context* context,
+                                       const cl_mem_properties* properties,
+                                       std::vector<cl_mem_properties>& props,
+                                       cvk_external_memory_info& ext_mem_info) {
+    if (properties == nullptr) {
+        return CL_SUCCESS;
+    }
+
+    std::unordered_set<cl_mem_properties> seen;
+    bool has_device_list = false;
+    std::vector<cvk_device*> device_list;
+
+    const cl_mem_properties* p = properties;
+    while (*p != 0) {
+        cl_mem_properties key = *p;
+        if (seen.count(key) > 0) {
+            return CL_INVALID_PROPERTY;
+        }
+        seen.insert(key);
+
+        if (key == CL_MEM_DEVICE_HANDLE_LIST_KHR) {
+            if (context->device()
+                    ->platform()
+                    ->external_memory_import_handle_types()
+                    .empty() &&
+                context->device()
+                    ->external_memory_import_handle_types()
+                    .empty()) {
+                return CL_INVALID_PROPERTY;
+            }
+            has_device_list = true;
+            props.push_back(key);
+            p++;
+            std::unordered_set<cl_device_id> seen_devices;
+            while (*p != CL_MEM_DEVICE_HANDLE_LIST_END_KHR) {
+                auto devapi = reinterpret_cast<cl_device_id>(*p);
+                if (!is_valid_device(devapi) ||
+                    !context->has_device(icd_downcast(devapi))) {
+                    return CL_INVALID_DEVICE;
+                }
+                if (seen_devices.count(devapi) > 0) {
+                    return CL_INVALID_PROPERTY;
+                }
+                seen_devices.insert(devapi);
+                device_list.push_back(icd_downcast(devapi));
+                props.push_back(*p);
+                p++;
+            }
+            if (device_list.empty()) {
+                return CL_INVALID_PROPERTY;
+            }
+            props.push_back(*p); // CL_MEM_DEVICE_HANDLE_LIST_END_KHR
+            p++;
+        } else {
+            return CL_INVALID_PROPERTY;
+        }
+    }
+    props.push_back(0);
+
+    if (has_device_list && !ext_mem_info.is_external()) {
+        return CL_INVALID_PROPERTY;
+    }
+
+    if (ext_mem_info.is_external()) {
+        if (has_device_list) {
+            for (auto* dev : device_list) {
+                if (!dev->supports_external_memory_import_handle_type(
+                        ext_mem_info.handle_type)) {
+                    return CL_INVALID_DEVICE;
+                }
+            }
+            ext_mem_info.devices = std::move(device_list);
+        } else {
+            if (!context->device()->supports_external_memory_import_handle_type(
+                    ext_mem_info.handle_type)) {
+                return CL_INVALID_DEVICE;
+            }
+        }
+    }
+
+    return CL_SUCCESS;
+}
+
 static cl_mem CLVK_API_CALL cvk_create_buffer_with_properties(
     cl_context context, const cl_mem_properties* properties, cl_mem_flags flags,
     size_t size, void* host_ptr, cl_int* errcode_ret) {
@@ -1881,69 +2012,57 @@ static cl_mem CLVK_API_CALL cvk_create_buffer_with_properties(
         return nullptr;
     }
 
+    auto ctx = icd_downcast(context);
+
     // Validate properties
     std::vector<cl_mem_properties> props;
-
-    if (properties != nullptr) {
-        while (*properties) {
-            // We dont't currently support any properties so return an error
-            *errcode_ret = CL_INVALID_PROPERTY;
-            return nullptr;
-            props.push_back(*properties);
-            properties++;
-        }
-        props.push_back(0);
+    cvk_external_memory_info ext_mem_info;
+    cl_int prop_err =
+        cvk_parse_mem_properties(ctx, properties, props, ext_mem_info);
+    if (prop_err != CL_SUCCESS) {
+        *errcode_ret = prop_err;
+        return nullptr;
     }
 
     // Validate flags
-    if ((flags & CL_MEM_READ_WRITE) && (flags & CL_MEM_WRITE_ONLY)) {
-        *errcode_ret = CL_INVALID_VALUE;
-        return nullptr;
-    }
-    if ((flags & CL_MEM_READ_ONLY) &&
-        (flags & (CL_MEM_WRITE_ONLY | CL_MEM_READ_WRITE))) {
-        *errcode_ret = CL_INVALID_VALUE;
-        return nullptr;
-    }
-    if ((flags & (CL_MEM_ALLOC_HOST_PTR | CL_MEM_COPY_HOST_PTR)) &&
-        (flags & CL_MEM_USE_HOST_PTR)) {
-        *errcode_ret = CL_INVALID_VALUE;
-        return nullptr;
-    }
-    if ((flags & CL_MEM_HOST_READ_ONLY) && (flags & CL_MEM_HOST_WRITE_ONLY)) {
-        *errcode_ret = CL_INVALID_VALUE;
-        return nullptr;
-    }
-    if ((flags & CL_MEM_HOST_NO_ACCESS) &&
-        (flags & (CL_MEM_HOST_READ_ONLY | CL_MEM_HOST_WRITE_ONLY))) {
-        *errcode_ret = CL_INVALID_VALUE;
+    cl_int flags_err =
+        cvk_validate_mem_flags(flags, ext_mem_info.is_external());
+    if (flags_err != CL_SUCCESS) {
+        *errcode_ret = flags_err;
         return nullptr;
     }
 
-    // Validate size
-    // TODO CL_INVALID_BUFFER_SIZE if CL_MEM_USE_HOST_PTR is set in flags and
-    // host_ptr is a pointer returned by clSVMAlloc and size is greater than the
-    // size passed to clSVMAlloc.
-    if ((size == 0) ||
-        (!icd_downcast(context)->is_mem_alloc_size_valid(size))) {
-        *errcode_ret = CL_INVALID_BUFFER_SIZE;
-        return nullptr;
+    if (ext_mem_info.is_external()) {
+        if (host_ptr != nullptr) {
+            *errcode_ret = CL_INVALID_HOST_PTR;
+            return nullptr;
+        }
+    } else {
+        // Validate size
+        // TODO CL_INVALID_BUFFER_SIZE if CL_MEM_USE_HOST_PTR is set in flags
+        // and host_ptr is a pointer returned by clSVMAlloc and size is greater
+        // than the size passed to clSVMAlloc.
+        if ((size == 0) || (!ctx->is_mem_alloc_size_valid(size))) {
+            *errcode_ret = CL_INVALID_BUFFER_SIZE;
+            return nullptr;
+        }
+
+        // Validate host_ptr
+        if ((host_ptr == nullptr) &&
+            (flags & (CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR))) {
+            *errcode_ret = CL_INVALID_HOST_PTR;
+            return nullptr;
+        }
+        if ((host_ptr != nullptr) &&
+            !(flags & (CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR))) {
+            *errcode_ret = CL_INVALID_HOST_PTR;
+            return nullptr;
+        }
     }
 
-    // Validate host_ptr
-    if ((host_ptr == nullptr) &&
-        (flags & (CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR))) {
-        *errcode_ret = CL_INVALID_HOST_PTR;
-        return nullptr;
-    }
-    if ((host_ptr != nullptr) &&
-        !(flags & (CL_MEM_USE_HOST_PTR | CL_MEM_COPY_HOST_PTR))) {
-        *errcode_ret = CL_INVALID_HOST_PTR;
-        return nullptr;
-    }
-
-    auto buffer = cvk_buffer::create(icd_downcast(context), flags, size,
-                                     host_ptr, std::move(props), errcode_ret);
+    auto buffer =
+        cvk_buffer::create(ctx, flags, size, host_ptr, std::move(props),
+                           errcode_ret, std::move(ext_mem_info));
 
     if (*errcode_ret != CL_SUCCESS) {
         return nullptr;
@@ -5042,16 +5161,33 @@ cl_int CLVK_API_CALL clGetSamplerInfo(cl_sampler samp,
     return ret;
 }
 
-cl_mem cvk_create_image(cl_context context, cl_mem_flags flags,
-                        const cl_image_format* image_format,
+cl_mem cvk_create_image(cl_context context, const cl_mem_properties* properties,
+                        cl_mem_flags flags, const cl_image_format* image_format,
                         const cl_image_desc* image_desc, void* host_ptr,
-                        std::vector<cl_mem_properties>&& properties,
                         cl_int* errcode_ret) {
     if (!is_valid_context(context)) {
         *errcode_ret = CL_INVALID_CONTEXT;
         return nullptr;
     }
-    // TODO CL_INVALID_VALUE if values specified in flags are not valid.
+
+    auto ctx = icd_downcast(context);
+
+    std::vector<cl_mem_properties> props;
+    cvk_external_memory_info ext_mem_info;
+    cl_int prop_err =
+        cvk_parse_mem_properties(ctx, properties, props, ext_mem_info);
+    if (prop_err != CL_SUCCESS) {
+        *errcode_ret = prop_err;
+        return nullptr;
+    }
+
+    cl_int flags_err =
+        cvk_validate_mem_flags(flags, ext_mem_info.is_external());
+    if (flags_err != CL_SUCCESS) {
+        *errcode_ret = flags_err;
+        return nullptr;
+    }
+
     // TODO CL_INVALID_HOST_PTR if host_ptr in image_desc is NULL and
     // CL_MEM_USE_HOST_PTR or CL_MEM_COPY_HOST_PTR are set in flags or if
     // host_ptr is not NULL but CL_MEM_COPY_HOST_PTR or CL_MEM_USE_HOST_PTR are
@@ -5069,6 +5205,13 @@ cl_mem cvk_create_image(cl_context context, cl_mem_flags flags,
     // the buffer object was created with CL_MEM_HOST_NO_ACCESS and flags
     // specifies CL_MEM_HOST_READ_ONLY or CL_MEM_HOST_WRITE_ONLY.
 
+    if (ext_mem_info.is_external()) {
+        if (host_ptr != nullptr) {
+            *errcode_ret = CL_INVALID_HOST_PTR;
+            return nullptr;
+        }
+    }
+
     if (image_format == nullptr) {
         *errcode_ret = CL_INVALID_IMAGE_FORMAT_DESCRIPTOR;
         return nullptr;
@@ -5084,18 +5227,17 @@ cl_mem cvk_create_image(cl_context context, cl_mem_flags flags,
         return nullptr;
     }
 
-    return cvk_image::create(icd_downcast(context), flags, image_desc,
-                             image_format, host_ptr, std::move(properties),
-                             errcode_ret);
+    return cvk_image::create(ctx, flags, image_desc, image_format, host_ptr,
+                             std::move(props), errcode_ret,
+                             std::move(ext_mem_info));
 }
 
 cl_mem cvk_create_image(cl_context context, cl_mem_flags flags,
                         const cl_image_format* image_format,
                         const cl_image_desc* image_desc, void* host_ptr,
                         cl_int* errcode_ret) {
-    std::vector<cl_mem_properties> properties;
-    return cvk_create_image(context, flags, image_format, image_desc, host_ptr,
-                            std::move(properties), errcode_ret);
+    return cvk_create_image(context, nullptr, flags, image_format, image_desc,
+                            host_ptr, errcode_ret);
 }
 
 cl_mem CLVK_API_CALL clCreateImage(cl_context context, cl_mem_flags flags,
@@ -5132,18 +5274,8 @@ cl_mem CLVK_API_CALL clCreateImageWithProperties(
                  errcode_ret);
 
     cl_int err;
-    std::vector<cl_mem_properties> props;
-
-    if (properties != nullptr) {
-        while (*properties) {
-            props.push_back(*properties);
-            properties++;
-        }
-        props.push_back(0);
-    }
-
-    auto image = cvk_create_image(context, flags, image_format, image_desc,
-                                  host_ptr, std::move(props), &err);
+    auto image = cvk_create_image(context, properties, flags, image_format,
+                                  image_desc, host_ptr, &err);
     TRACE_INSTANT("clCreateImageWithProperties-image", "image",
                   (uintptr_t)image);
 
@@ -6919,6 +7051,95 @@ cl_int clRetainSemaphoreKHR(cl_semaphore_khr sema_object) {
     icd_downcast(sema_object)->retain();
 
     return CL_SUCCESS;
+}
+
+static cl_int cvk_enqueue_external_mem_objects(
+    cl_command_queue cq, cl_command_type type, cl_uint num_mem_objects,
+    const cl_mem* mem_objects, cl_uint num_events_in_wait_list,
+    const cl_event* event_wait_list, cl_event* event) {
+    auto command_queue = icd_downcast(cq);
+    if (!is_valid_command_queue(command_queue)) {
+        return CL_INVALID_COMMAND_QUEUE;
+    }
+
+    if ((num_mem_objects == 0 && mem_objects != nullptr) ||
+        (num_mem_objects > 0 && mem_objects == nullptr)) {
+        return CL_INVALID_VALUE;
+    }
+
+    for (cl_uint i = 0; i < num_mem_objects; i++) {
+        if (!is_valid_mem_object(mem_objects[i])) {
+            return CL_INVALID_MEM_OBJECT;
+        }
+        auto mem = icd_downcast(mem_objects[i]);
+        if (!mem->is_external_memory()) {
+            return CL_INVALID_MEM_OBJECT;
+        }
+        if (!mem->can_be_used_with_device(command_queue->device())) {
+            return CL_INVALID_COMMAND_QUEUE;
+        }
+        if (!is_same_context(command_queue, mem)) {
+            return CL_INVALID_CONTEXT;
+        }
+    }
+
+    if (!is_valid_event_wait_list(num_events_in_wait_list, event_wait_list)) {
+        return CL_INVALID_EVENT_WAIT_LIST;
+    }
+
+    if (!is_same_context(command_queue, num_events_in_wait_list,
+                         event_wait_list)) {
+        return CL_INVALID_CONTEXT;
+    }
+
+    for (cl_uint i = 0; i < num_events_in_wait_list; i++) {
+        if (icd_downcast(event_wait_list[i])->get_status() < 0) {
+            return CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST;
+        }
+    }
+
+    auto cmd = new cvk_command_external_mem_objects(
+        command_queue, type, num_mem_objects, mem_objects);
+    return command_queue->enqueue_command_with_deps(
+        cmd, num_events_in_wait_list, event_wait_list, event);
+}
+
+cl_int CLVK_API_CALL clEnqueueAcquireExternalMemObjectsKHR(
+    cl_command_queue command_queue, cl_uint num_mem_objects,
+    const cl_mem* mem_objects, cl_uint num_events_in_wait_list,
+    const cl_event* event_wait_list, cl_event* event) {
+    TRACE_FUNCTION("command_queue", (uintptr_t)command_queue, "num_mem_objects",
+                   num_mem_objects, "num_events_in_wait_list",
+                   num_events_in_wait_list);
+    LOG_API_CALL("command_queue = %p, num_mem_objects = %u, mem_objects = %p, "
+                 "num_events_in_wait_list = %u, event_wait_list = %p, "
+                 "event = %p",
+                 command_queue, num_mem_objects, mem_objects,
+                 num_events_in_wait_list, event_wait_list, event);
+
+    return cvk_enqueue_external_mem_objects(
+        command_queue, CL_COMMAND_ACQUIRE_EXTERNAL_MEM_OBJECTS_KHR,
+        num_mem_objects, mem_objects, num_events_in_wait_list, event_wait_list,
+        event);
+}
+
+cl_int CLVK_API_CALL clEnqueueReleaseExternalMemObjectsKHR(
+    cl_command_queue command_queue, cl_uint num_mem_objects,
+    const cl_mem* mem_objects, cl_uint num_events_in_wait_list,
+    const cl_event* event_wait_list, cl_event* event) {
+    TRACE_FUNCTION("command_queue", (uintptr_t)command_queue, "num_mem_objects",
+                   num_mem_objects, "num_events_in_wait_list",
+                   num_events_in_wait_list);
+    LOG_API_CALL("command_queue = %p, num_mem_objects = %u, mem_objects = %p, "
+                 "num_events_in_wait_list = %u, event_wait_list = %p, "
+                 "event = %p",
+                 command_queue, num_mem_objects, mem_objects,
+                 num_events_in_wait_list, event_wait_list, event);
+
+    return cvk_enqueue_external_mem_objects(
+        command_queue, CL_COMMAND_RELEASE_EXTERNAL_MEM_OBJECTS_KHR,
+        num_mem_objects, mem_objects, num_events_in_wait_list, event_wait_list,
+        event);
 }
 
 // clang-format off

@@ -572,6 +572,19 @@ struct cvk_device : public _cl_device_id,
                             }) != m_extensions.end();
     }
 
+    const std::vector<cl_external_memory_handle_type_khr>&
+    external_memory_import_handle_types() const {
+        return m_external_memory_import_handle_types;
+    }
+
+    bool supports_external_memory_import_handle_type(
+        cl_external_memory_handle_type_khr handle_type) const {
+        return std::find(m_external_memory_import_handle_types.begin(),
+                         m_external_memory_import_handle_types.end(),
+                         handle_type) !=
+               m_external_memory_import_handle_types.end();
+    }
+
     /// Returns true if the device supports the given SPIR-V capability.
     CHECK_RETURN bool supports_capability(spv::Capability capability) const;
 
@@ -945,6 +958,8 @@ private:
 
     std::string m_extension_string;
     std::vector<cl_name_version> m_extensions;
+    std::vector<cl_external_memory_handle_type_khr>
+        m_external_memory_import_handle_types;
     std::string m_ils_string;
     std::vector<cl_name_version> m_ils;
     std::vector<cl_name_version> m_opencl_c_versions;
@@ -997,20 +1012,48 @@ static inline cvk_device* icd_downcast(cl_device_id device) {
 
 struct cvk_platform : public _cl_platform_id,
                       object_magic_header<object_magic::platform> {
-    cvk_platform() {
+    cvk_platform() { build_extension_list(); }
+    ~cvk_platform() {
+        for (auto dev : m_devices) {
+            dev->release();
+        }
+    }
+
+    void build_extension_list() {
         m_extensions = {
             MAKE_NAME_VERSION(1, 0, 0, "cl_khr_icd"),
             MAKE_NAME_VERSION(1, 0, 0, "cl_khr_extended_versioning"),
         };
 
+        m_external_memory_import_handle_types.clear();
+        if (!m_devices.empty()) {
+            for (auto handle_type :
+                 m_devices[0]->external_memory_import_handle_types()) {
+                bool all_support = true;
+                for (size_t i = 1; i < m_devices.size(); i++) {
+                    if (!m_devices[i]
+                             ->supports_external_memory_import_handle_type(
+                                 handle_type)) {
+                        all_support = false;
+                        break;
+                    }
+                }
+                if (all_support) {
+                    m_external_memory_import_handle_types.push_back(
+                        handle_type);
+                }
+            }
+        }
+
+        if (!m_external_memory_import_handle_types.empty()) {
+            m_extensions.push_back(MAKE_NAME_VERSION(
+                1, 0, 1, CL_KHR_EXTERNAL_MEMORY_EXTENSION_NAME));
+        }
+
+        m_extension_string.clear();
         for (auto& ext : m_extensions) {
             m_extension_string += ext.name;
             m_extension_string += " ";
-        }
-    }
-    ~cvk_platform() {
-        for (auto dev : m_devices) {
-            dev->release();
         }
     }
 
@@ -1053,6 +1096,19 @@ struct cvk_platform : public _cl_platform_id,
 
     const std::string& extension_string() const { return m_extension_string; }
 
+    const std::vector<cl_external_memory_handle_type_khr>&
+    external_memory_import_handle_types() const {
+        return m_external_memory_import_handle_types;
+    }
+
+    bool supports_external_memory_import_handle_type(
+        cl_external_memory_handle_type_khr handle_type) const {
+        return std::find(m_external_memory_import_handle_types.begin(),
+                         m_external_memory_import_handle_types.end(),
+                         handle_type) !=
+               m_external_memory_import_handle_types.end();
+    }
+
     cl_ulong host_timer_resolution() const {
         for (auto dev : m_devices) {
             if (!dev->has_timer_support()) {
@@ -1065,6 +1121,8 @@ struct cvk_platform : public _cl_platform_id,
 private:
     std::vector<cl_name_version> m_extensions;
     std::string m_extension_string;
+    std::vector<cl_external_memory_handle_type_khr>
+        m_external_memory_import_handle_types;
     std::vector<cvk_device*> m_devices;
 };
 

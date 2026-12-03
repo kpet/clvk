@@ -1176,3 +1176,32 @@ private:
     cvk_buffer_holder m_dst_buffer;
     std::vector<VkBufferCopy> m_regions;
 };
+
+struct cvk_command_external_mem_objects final : public cvk_command_batchable {
+
+    cvk_command_external_mem_objects(cvk_command_queue* queue,
+                                     cl_command_type type,
+                                     cl_uint num_mem_objects,
+                                     const cl_mem* mem_objects)
+        : cvk_command_batchable(type, queue) {
+        m_mem_objects.reserve(num_mem_objects);
+        for (cl_uint i = 0; i < num_mem_objects; i++) {
+            m_mem_objects.emplace_back(icd_downcast(mem_objects[i]));
+        }
+    }
+
+    CHECK_RETURN cl_int
+    build_batchable_inner(cvk_command_buffer& cmdbuf) override final;
+
+    const std::vector<cvk_mem*> memory_objects() const override final {
+        std::vector<cvk_mem*> ret;
+        ret.reserve(m_mem_objects.size());
+        for (const auto& mem : m_mem_objects) {
+            ret.push_back(mem);
+        }
+        return ret;
+    }
+
+private:
+    std::vector<cvk_mem_holder> m_mem_objects;
+};

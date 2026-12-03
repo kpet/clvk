@@ -16,6 +16,7 @@ add_gtest_executable(api_tests
     compiler.cpp
     dependencies.cpp
     enqueue.cpp
+    external_memory.cpp
     images.cpp
     local_buffer.cpp
     main.cpp

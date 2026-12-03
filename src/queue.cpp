@@ -1943,3 +1943,117 @@ cl_int cvk_command_buffer_device_copy::build_batchable_inner(
 
     return CL_SUCCESS;
 }
+
+cl_int cvk_command_external_mem_objects::build_batchable_inner(
+    cvk_command_buffer& cmdbuf) {
+    if (m_mem_objects.empty()) {
+        return CL_SUCCESS;
+    }
+
+    bool is_acquire = (m_type == CL_COMMAND_ACQUIRE_EXTERNAL_MEM_OBJECTS_KHR);
+    CVK_ASSERT(is_acquire ||
+               m_type == CL_COMMAND_RELEASE_EXTERNAL_MEM_OBJECTS_KHR);
+
+    uint32_t queue_family = m_queue->vulkan_queue().queue_family();
+    uint32_t src_queue_family =
+        is_acquire ? VK_QUEUE_FAMILY_FOREIGN_EXT : queue_family;
+    uint32_t dst_queue_family =
+        is_acquire ? queue_family : VK_QUEUE_FAMILY_FOREIGN_EXT;
+
+    VkPipelineStageFlags src_stage = is_acquire
+                                         ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                         : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkPipelineStageFlags dst_stage = is_acquire
+                                         ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+                                         : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+
+    VkAccessFlags src_access =
+        is_acquire ? 0
+                   : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    VkAccessFlags dst_access =
+        is_acquire ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
+                   : 0;
+
+    std::vector<VkBufferMemoryBarrier> buffer_barriers;
+    std::vector<VkImageMemoryBarrier> image_barriers;
+
+    for (const auto& mem : m_mem_objects) {
+        if (mem->is_buffer_type()) {
+            auto* buf = static_cast<cvk_buffer*>(static_cast<cvk_mem*>(mem));
+            buffer_barriers.push_back({
+                VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                nullptr,
+                src_access,
+                dst_access,
+                src_queue_family,
+                dst_queue_family,
+                buf->vulkan_buffer(),
+                buf->vulkan_buffer_offset(),
+                VK_WHOLE_SIZE,
+            });
+        } else if (mem->is_image_type()) {
+            auto* img = static_cast<cvk_image*>(static_cast<cvk_mem*>(mem));
+            CVK_ASSERT(!img->is_backed_by_buffer_view());
+            VkImageSubresourceRange subresource_range = {
+                VK_IMAGE_ASPECT_COLOR_BIT, // aspectMask
+                0,                         // baseMipLevel
+                VK_REMAINING_MIP_LEVELS,   // levelCount
+                0,                         // baseArrayLayer
+                VK_REMAINING_ARRAY_LAYERS, // layerCount
+            };
+            // External images skip cvk_command_image_init (which would
+            // transition UNDEFINED -> GENERAL and could discard externally
+            // populated contents). Per the Vulkan foreign-queue ownership
+            // transfer rules (VK_EXT_queue_family_foreign), foreign acquires
+            // and releases use GENERAL -> GENERAL to preserve the existing
+            // external contents and match the layout used by clvk image ops.
+            image_barriers.push_back({
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                nullptr,
+                src_access,
+                dst_access,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                src_queue_family,
+                dst_queue_family,
+                img->vulkan_image(),
+                subresource_range,
+            });
+        }
+    }
+
+    if (!buffer_barriers.empty() || !image_barriers.empty()) {
+        vkCmdPipelineBarrier(
+            cmdbuf, src_stage, dst_stage,
+            0,       // dependencyFlags
+            0,       // memoryBarrierCount
+            nullptr, // pMemoryBarriers
+            static_cast<uint32_t>(buffer_barriers.size()),
+            buffer_barriers.empty() ? nullptr : buffer_barriers.data(),
+            static_cast<uint32_t>(image_barriers.size()),
+            image_barriers.empty() ? nullptr : image_barriers.data());
+    }
+
+    // Make acquired buffer writes visible to host operations (e.g. vkMapMemory)
+    // using a separate non-QFOT barrier so VK_PIPELINE_STAGE_HOST_BIT is never
+    // combined with a queue family ownership transfer.
+    if (is_acquire && !buffer_barriers.empty()) {
+        VkMemoryBarrier host_barrier = {
+            VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            nullptr,
+            VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
+        };
+        vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT,
+                             0, // dependencyFlags
+                             1, // memoryBarrierCount
+                             &host_barrier,
+                             0,        // bufferMemoryBarrierCount
+                             nullptr,  // pBufferMemoryBarriers
+                             0,        // imageMemoryBarrierCount
+                             nullptr); // pImageMemoryBarriers
+    }
+
+    return CL_SUCCESS;
+}

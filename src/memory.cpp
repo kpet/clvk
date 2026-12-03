@@ -93,11 +93,14 @@ void cvk_mem::flush_memory(VkDeviceSize offset, VkDeviceSize size) {
 std::unique_ptr<cvk_buffer>
 cvk_buffer::create(cvk_context* context, cl_mem_flags flags, size_t size,
                    void* host_ptr, std::vector<cl_mem_properties>&& properties,
-                   cl_int* errcode_ret) {
+                   cl_int* errcode_ret,
+                   cvk_external_memory_info&& ext_mem_info) {
+    void* ext_handle = ext_mem_info.handle;
     auto buffer = std::make_unique<cvk_buffer>(
-        context, flags, size, host_ptr, nullptr, 0, std::move(properties));
+        context, flags, size, host_ptr, nullptr, 0, std::move(properties),
+        std::move(ext_mem_info));
 
-    if (!buffer->init()) {
+    if (!buffer->init(ext_handle)) {
         *errcode_ret = CL_OUT_OF_RESOURCES;
         return nullptr;
     }
@@ -106,7 +109,7 @@ cvk_buffer::create(cvk_context* context, cl_mem_flags flags, size_t size,
     return buffer;
 }
 
-bool cvk_buffer::init() {
+bool cvk_buffer::init(void* external_memory_handle) {
     auto device = m_context->device();
     auto vkdev = device->vulkan_device();
 
@@ -125,6 +128,11 @@ bool cvk_buffer::init() {
     VkResult res = vkCreateBuffer(vkdev, &createInfo, nullptr, &m_buffer);
 
     if (res != VK_SUCCESS) {
+        return false;
+    }
+
+    if (is_external_memory()) {
+        UNUSED(external_memory_handle);
         return false;
     }
 
@@ -329,15 +337,18 @@ cvk_image* cvk_image::create(cvk_context* ctx, cl_mem_flags flags,
                              const cl_image_desc* desc,
                              const cl_image_format* format, void* host_ptr,
                              std::vector<cl_mem_properties>&& properties,
-                             cl_int* errcode_ret) {
+                             cl_int* errcode_ret,
+                             cvk_external_memory_info&& ext_mem_info) {
+    void* ext_handle = ext_mem_info.handle;
     auto image = std::make_unique<cvk_image>(ctx, flags, desc, format, host_ptr,
-                                             std::move(properties));
+                                             std::move(properties),
+                                             std::move(ext_mem_info));
 
-    *errcode_ret = image->init();
+    *errcode_ret = image->init(ext_handle);
     return *errcode_ret == CL_SUCCESS ? image.release() : nullptr;
 }
 
-cl_int cvk_image::init_vulkan_image() {
+cl_int cvk_image::init_vulkan_image(void* external_memory_handle) {
     // Translate image type and size
     VkImageType image_type;
     VkImageViewType view_type;
@@ -469,25 +480,31 @@ cl_int cvk_image::init_vulkan_image() {
     }
 
     CVK_ASSERT(m_desc.image_type != CL_MEM_OBJECT_IMAGE1D_BUFFER);
-    // Select memory type
-    cvk_device::allocation_parameters params =
-        device->select_memory_for(m_image);
-    if (params.memory_type_index == VK_MAX_MEMORY_TYPES) {
-        cvk_error_fn("Could not get memory type!");
+    if (is_external_memory()) {
+        UNUSED(external_memory_handle);
         return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    }
+    } else {
+        // Select memory type
+        cvk_device::allocation_parameters params =
+            device->select_memory_for(m_image);
+        if (params.memory_type_index == VK_MAX_MEMORY_TYPES) {
+            cvk_error_fn("Could not get memory type!");
+            return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        }
 
-    // Allocate memory
-    m_memory = std::make_shared<cvk_memory_allocation>(
-        vkdev, params.size, params.memory_type_index, params.memory_coherent,
-        params.memory_host_visible, device->keep_memory_allocations_mapped(),
-        device->vulkan_limits().nonCoherentAtomSize);
+        // Allocate memory
+        m_memory = std::make_shared<cvk_memory_allocation>(
+            vkdev, params.size, params.memory_type_index,
+            params.memory_coherent, params.memory_host_visible,
+            device->keep_memory_allocations_mapped(),
+            device->vulkan_limits().nonCoherentAtomSize);
 
-    res = m_memory->allocate(device->uses_physical_addressing());
+        res = m_memory->allocate(device->uses_physical_addressing());
 
-    if (res != VK_SUCCESS) {
-        cvk_error_fn("Could not allocate memory!");
-        return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        if (res != VK_SUCCESS) {
+            cvk_error_fn("Could not allocate memory!");
+            return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        }
     }
 
     // Bind the image to memory
@@ -620,11 +637,11 @@ cl_int cvk_image::init_vulkan_texel_buffer() {
     return CL_SUCCESS;
 }
 
-cl_int cvk_image::init() {
+cl_int cvk_image::init(void* external_memory_handle) {
     if (is_backed_by_buffer_view()) {
         return init_vulkan_texel_buffer();
     } else {
-        return init_vulkan_image();
+        return init_vulkan_image(external_memory_handle);
     }
 }
 

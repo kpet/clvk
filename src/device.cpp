@@ -899,18 +899,26 @@ void cvk_device::build_extension_ils_list() {
         m_extensions.push_back(extension);
     }
 
-    auto config_extensions_masked = config.device_extensions_masked();
-    for (auto& config_extension_masked : config_extensions_masked) {
-        for (auto it = m_extensions.begin(); it != m_extensions.end(); it++) {
-            if (strcmp(config_extension_masked.c_str(),
-                       CL_KHR_FP16_EXTENSION_NAME) == 0) {
-                m_has_fp16_support = false;
-            }
-            if (strcmp(config_extension_masked.c_str(), it->name) == 0) {
+    auto erase_extension = [&](const char* name) {
+        for (auto it = m_extensions.begin(); it != m_extensions.end(); ++it) {
+            if (strcmp(name, it->name) == 0) {
                 m_extensions.erase(it);
                 break;
             }
         }
+    };
+
+    auto config_extensions_masked = config.device_extensions_masked();
+    for (auto& config_extension_masked : config_extensions_masked) {
+        if (strcmp(config_extension_masked.c_str(),
+                   CL_KHR_FP16_EXTENSION_NAME) == 0) {
+            m_has_fp16_support = false;
+        }
+        if (strcmp(config_extension_masked.c_str(),
+                   CL_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) == 0) {
+            m_external_memory_import_handle_types.clear();
+        }
+        erase_extension(config_extension_masked.c_str());
     }
 
     m_has_subgroup_ifp_support =
