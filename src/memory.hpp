@@ -16,6 +16,7 @@
 
 #include <array>
 #include <list>
+#include <optional>
 
 #include "device.hpp"
 #include "event.hpp"
@@ -25,11 +26,11 @@
 struct cvk_memory_allocation {
 
     cvk_memory_allocation(VkDevice dev, VkDeviceSize size, uint32_t type_index,
-                          bool coherent, bool keep_mapping,
+                          bool coherent, bool host_visible, bool keep_mapping,
                           VkDeviceSize non_coherent_atom_size)
         : m_device(dev), m_size(size), m_memory(VK_NULL_HANDLE),
           m_memory_type_index(type_index), m_coherent(coherent),
-          m_keep_mapping(keep_mapping),
+          m_host_visible(host_visible), m_keep_mapping(keep_mapping),
           m_non_coherent_atom_size(
               std::max<VkDeviceSize>(1, non_coherent_atom_size)),
           m_map_ptr(nullptr) {}
@@ -126,6 +127,8 @@ struct cvk_memory_allocation {
         }
     }
 
+    bool is_host_visible() const { return m_host_visible; }
+
     VkDeviceMemory vulkan_memory() { return m_memory; }
 
 private:
@@ -150,6 +153,7 @@ private:
     VkDeviceMemory m_memory;
     uint32_t m_memory_type_index;
     bool m_coherent;
+    bool m_host_visible;
     bool m_keep_mapping;
     VkDeviceSize m_non_coherent_atom_size;
     void* m_map_ptr;
@@ -252,6 +256,10 @@ struct cvk_mem : public _cl_mem, api_object<object_magic::memory_object> {
     cl_mem_flags flags() const { return m_flags; }
     const std::vector<cl_mem_properties>& properties() const {
         return m_properties;
+    }
+    bool is_host_visible() const {
+        auto mem = memory();
+        return mem != nullptr && mem->is_host_visible();
     }
 
     std::shared_ptr<cvk_memory_allocation> memory() const {
@@ -406,6 +414,7 @@ static inline cvk_mem* icd_downcast(cl_mem mem) {
 struct cvk_buffer;
 struct cvk_image;
 
+using cvk_buffer_holder = refcounted_holder<cvk_buffer>;
 using cvk_image_holder = refcounted_holder<cvk_image>;
 
 struct cvk_memobj_mappping {
@@ -421,6 +430,10 @@ struct cvk_buffer_mapping : public cvk_memobj_mappping {
     // Needed for buffer mapped through clEnqueueMapImage with a
     // CL_MEM_OBJECT_IMAGE1D_BUFFER.
     cvk_image_holder image;
+
+    // Needed when mapping a non-host-visible buffer (e.g., imported external
+    // memory backed by device-local memory).
+    cvk_buffer_holder staging_buffer;
 };
 
 struct cvk_buffer : public cvk_mem {
@@ -497,6 +510,35 @@ struct cvk_buffer : public cvk_mem {
     bool find_or_create_mapping(cvk_buffer_mapping& mapping, size_t offset,
                                 size_t size, cl_map_flags flags,
                                 cvk_image* image) {
+        if (!is_host_visible()) {
+            cl_int err;
+            auto staging = cvk_buffer::create(context(), CL_MEM_READ_WRITE,
+                                              size, nullptr, &err);
+            if (err != CL_SUCCESS) {
+                return false;
+            }
+            if (!staging->map()) {
+                return false;
+            }
+            mapping.buffer = this;
+            mapping.offset = offset;
+            mapping.size = size;
+            mapping.ptr = staging->map_ptr(0);
+            mapping.flags = flags;
+            mapping.image.reset(image);
+            mapping.staging_buffer.adopt(staging.release());
+
+            // Insert immediately so a subsequent non-blocking unmap enqueue
+            // can look up the staging mapping before map executes.
+            std::lock_guard<std::mutex> lock(m_mappings_lock);
+            if (m_mappings.count(mapping.ptr) != 0) {
+                mapping.staging_buffer->unmap();
+                mapping.staging_buffer.reset(nullptr);
+                return false;
+            }
+            m_mappings.insert({mapping.ptr, mapping});
+            return true;
+        }
 
         if (!map()) {
             return false;
@@ -508,12 +550,18 @@ struct cvk_buffer : public cvk_mem {
         mapping.ptr = this->map_ptr(offset);
         mapping.flags = flags;
         mapping.image.reset(image);
+        mapping.staging_buffer.reset(nullptr);
 
         return true;
     }
 
     bool insert_mapping(const cvk_buffer_mapping& mapping) {
         std::lock_guard<std::mutex> lock(m_mappings_lock);
+        if (mapping.staging_buffer != nullptr) {
+            mapping.staging_buffer->invalidate_memory(0, mapping.size);
+            return true;
+        }
+
         auto num_mappings_with_same_pointer = m_mappings.count(mapping.ptr);
         // TODO support multiple mappings with the same pointer
         if (num_mappings_with_same_pointer != 0) {
@@ -530,12 +578,25 @@ struct cvk_buffer : public cvk_mem {
         return true;
     }
 
+    std::optional<cvk_buffer_mapping> find_mapping(void* ptr) {
+        std::lock_guard<std::mutex> lock(m_mappings_lock);
+        auto it = m_mappings.find(ptr);
+        if (it == m_mappings.end()) {
+            return std::nullopt;
+        }
+        return it->second;
+    }
+
     cvk_buffer_mapping remove_mapping(void* ptr) {
         std::lock_guard<std::mutex> lock(m_mappings_lock);
         CVK_ASSERT(m_mappings.count(ptr) > 0);
         auto mapping = m_mappings.at(ptr);
         m_mappings.erase(ptr);
-        mapping.buffer->unmap();
+        if (mapping.staging_buffer != nullptr) {
+            mapping.staging_buffer->unmap();
+        } else {
+            mapping.buffer->unmap();
+        }
         return mapping;
     }
 
@@ -544,7 +605,12 @@ struct cvk_buffer : public cvk_mem {
         if (m_mappings.count(mapping.ptr)) {
             m_mappings.erase(mapping.ptr);
         }
-        mapping.buffer->unmap();
+        if (mapping.staging_buffer != nullptr) {
+            mapping.staging_buffer->unmap();
+            mapping.staging_buffer.reset(nullptr);
+        } else {
+            mapping.buffer->unmap();
+        }
     }
 
     uint64_t device_address() const {
@@ -566,8 +632,6 @@ private:
     std::unordered_map<void*, cvk_buffer_mapping> m_mappings;
     std::mutex m_mappings_lock;
 };
-
-using cvk_buffer_holder = refcounted_holder<cvk_buffer>;
 
 struct cvk_sampler;
 using cvk_sampler_holder = refcounted_holder<cvk_sampler>;

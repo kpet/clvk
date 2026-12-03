@@ -1488,7 +1488,7 @@ cl_int cvk_command_map_buffer::build(void** map_ptr) {
     }
 
     m_mapping_needs_releasing_on_destruction = true;
-    *map_ptr = m_mapping.buffer->map_ptr(m_offset);
+    *map_ptr = m_mapping.ptr;
 
     return CL_SUCCESS;
 }
@@ -1884,6 +1884,62 @@ cvk_command_image_init::build_batchable_inner(cvk_command_buffer& cmdbuf) {
                              1,              // imageMemoryBarrierCount
                              &imageBarrier); // pImageMemoryBarriers
     }
+
+    return CL_SUCCESS;
+}
+
+cl_int cvk_command_buffer_device_copy::build_batchable_inner(
+    cvk_command_buffer& cmdbuf) {
+    VkDeviceSize src_base = m_src_buffer->vulkan_buffer_offset();
+    VkDeviceSize dst_base = m_dst_buffer->vulkan_buffer_offset();
+
+    std::vector<VkBufferCopy> regions;
+    regions.reserve(m_regions.size());
+    for (const auto& r : m_regions) {
+        if (r.size == 0) {
+            continue;
+        }
+        regions.push_back(
+            {r.srcOffset + src_base, r.dstOffset + dst_base, r.size});
+    }
+    if (regions.empty()) {
+        return CL_SUCCESS;
+    }
+
+    VkMemoryBarrier preBarrier = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        nullptr,
+        VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+    };
+
+    vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0,           // dependencyFlags
+                         1,           // memoryBarrierCount
+                         &preBarrier, // pMemoryBarriers
+                         0,           // bufferMemoryBarrierCount
+                         nullptr,     // pBufferMemoryBarriers
+                         0,           // imageMemoryBarrierCount
+                         nullptr);    // pImageMemoryBarriers
+
+    vkCmdCopyBuffer(cmdbuf, m_src_buffer->vulkan_buffer(),
+                    m_dst_buffer->vulkan_buffer(),
+                    static_cast<uint32_t>(regions.size()), regions.data());
+
+    VkMemoryBarrier memoryBarrier = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT};
+
+    vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, // dependencyFlags
+                         1, // memoryBarrierCount
+                         &memoryBarrier,
+                         0,        // bufferMemoryBarrierCount
+                         nullptr,  // pBufferMemoryBarriers
+                         0,        // imageMemoryBarrierCount
+                         nullptr); // pImageMemoryBarriers
 
     return CL_SUCCESS;
 }

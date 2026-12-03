@@ -968,6 +968,8 @@ struct cvk_command_map_buffer final : public cvk_command_buffer_base_region {
     }
     CHECK_RETURN cl_int build(void** map_ptr);
 
+    cvk_buffer* staging_buffer() const { return m_mapping.staging_buffer; }
+
     const std::vector<cvk_mem*> memory_objects() const override {
         return {m_buffer};
     }
@@ -1144,4 +1146,33 @@ struct cvk_command_image_init final : public cvk_command_batchable {
 
 private:
     cvk_image_holder m_image;
+};
+
+struct cvk_command_buffer_device_copy final : public cvk_command_batchable {
+
+    cvk_command_buffer_device_copy(cl_command_type type,
+                                   cvk_command_queue* queue, cvk_buffer* src,
+                                   cvk_buffer* dst, size_t src_offset,
+                                   size_t dst_offset, size_t size)
+        : cvk_command_batchable(type, queue), m_src_buffer(src),
+          m_dst_buffer(dst), m_regions({{src_offset, dst_offset, size}}) {}
+
+    cvk_command_buffer_device_copy(cl_command_type type,
+                                   cvk_command_queue* queue, cvk_buffer* src,
+                                   cvk_buffer* dst,
+                                   std::vector<VkBufferCopy>&& regions)
+        : cvk_command_batchable(type, queue), m_src_buffer(src),
+          m_dst_buffer(dst), m_regions(std::move(regions)) {}
+
+    CHECK_RETURN cl_int
+    build_batchable_inner(cvk_command_buffer& cmdbuf) override final;
+
+    const std::vector<cvk_mem*> memory_objects() const override final {
+        return {m_src_buffer, m_dst_buffer};
+    }
+
+private:
+    cvk_buffer_holder m_src_buffer;
+    cvk_buffer_holder m_dst_buffer;
+    std::vector<VkBufferCopy> m_regions;
 };

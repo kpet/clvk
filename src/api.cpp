@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <cstddef>
+#include <initializer_list>
+#include <limits>
 
 #include "cl_headers.hpp"
 #include "icd.hpp"
@@ -3548,6 +3550,314 @@ cl_int CLVK_API_CALL clFinish(cl_command_queue command_queue) {
 
 /* Enqueued Commands APIs */
 
+static cvk_buffer_holder cvk_create_staging_buffer(cvk_context* context,
+                                                   size_t size,
+                                                   cl_int* errcode_ret) {
+    auto staging = cvk_buffer::create(context, CL_MEM_READ_WRITE, size, nullptr,
+                                      errcode_ret);
+    if (*errcode_ret != CL_SUCCESS) {
+        return {};
+    }
+    return cvk_buffer_holder::make_adopted(staging.release());
+}
+
+static cl_int
+cvk_enqueue_command_chain(cvk_command_queue* command_queue,
+                          cl_command_type combined_type,
+                          std::initializer_list<cvk_command*> cmds,
+                          bool blocking, cl_uint num_events_in_wait_list,
+                          const cl_event* event_wait_list, cl_event* event) {
+    CVK_ASSERT(cmds.size() > 0);
+
+    _cl_event* evt_first = nullptr;
+    _cl_event* evt_prev = nullptr;
+    cl_int err = CL_SUCCESS;
+
+    auto it = cmds.begin();
+    for (size_t i = 0; it != cmds.end(); ++it, ++i) {
+        bool is_first = (i == 0);
+        bool is_last = (i + 1 == cmds.size());
+        _cl_event* evt_next = nullptr;
+
+        if (is_first) {
+            err = command_queue->enqueue_command_with_deps(
+                *it, blocking && is_last, num_events_in_wait_list,
+                event_wait_list, &evt_next);
+        } else {
+            err = command_queue->enqueue_command_with_deps(
+                *it, blocking && is_last, 1, &evt_prev, &evt_next);
+        }
+
+        if (err != CL_SUCCESS) {
+            for (++it; it != cmds.end(); ++it) {
+                delete *it;
+            }
+            if (evt_next != nullptr) {
+                icd_downcast(evt_next)->release();
+            }
+            if (evt_prev != nullptr && evt_prev != evt_first) {
+                icd_downcast(evt_prev)->release();
+            }
+            if (evt_first != nullptr) {
+                icd_downcast(evt_first)->release();
+            }
+            return err;
+        }
+
+        if (is_first) {
+            evt_first = evt_next;
+            evt_prev = evt_next;
+        } else {
+            if (evt_prev != evt_first) {
+                icd_downcast(evt_prev)->release();
+            }
+            evt_prev = evt_next;
+        }
+    }
+
+    if (event != nullptr) {
+        if (evt_first == evt_prev) {
+            *event = evt_first;
+            return CL_SUCCESS;
+        }
+        *event = new cvk_event_combine(command_queue->context(), combined_type,
+                                       command_queue, icd_downcast(evt_first),
+                                       icd_downcast(evt_prev));
+    }
+    if (evt_prev != nullptr && evt_prev != evt_first) {
+        icd_downcast(evt_prev)->release();
+    }
+    if (evt_first != nullptr) {
+        icd_downcast(evt_first)->release();
+    }
+    return CL_SUCCESS;
+}
+
+static cl_int cvk_build_buffer_rect_copy_regions(
+    const size_t* src_origin, const size_t* dst_origin, const size_t* region,
+    size_t src_row_pitch, size_t src_slice_pitch, size_t dst_row_pitch,
+    size_t dst_slice_pitch, size_t src_buf_size, size_t dst_buf_size,
+    std::vector<VkBufferCopy>& copy_regions) {
+    if (region[0] == 0 || region[1] == 0 || region[2] == 0) {
+        return CL_INVALID_VALUE;
+    }
+
+    auto checked_mul = [](size_t a, size_t b, size_t& out) {
+        if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+            return false;
+        }
+        out = a * b;
+        return true;
+    };
+    auto checked_add = [](size_t a, size_t b, size_t& out) {
+        if (a > std::numeric_limits<size_t>::max() - b) {
+            return false;
+        }
+        out = a + b;
+        return true;
+    };
+    auto compute_bounds = [&](const size_t* origin, size_t row_pitch,
+                              size_t slice_pitch, size_t buf_size,
+                              size_t& eff_row_pitch, size_t& eff_slice_pitch,
+                              size_t& base) {
+        eff_row_pitch = row_pitch == 0 ? region[0] : row_pitch;
+        if (eff_row_pitch < region[0]) {
+            return false;
+        }
+        size_t min_slice_pitch;
+        if (!checked_mul(region[1], eff_row_pitch, min_slice_pitch)) {
+            return false;
+        }
+        eff_slice_pitch = slice_pitch == 0 ? min_slice_pitch : slice_pitch;
+        if (eff_slice_pitch < min_slice_pitch) {
+            return false;
+        }
+        size_t z_off, y_off, base_xy, z_span, y_span, span, end;
+        return checked_mul(origin[2], eff_slice_pitch, z_off) &&
+               checked_mul(origin[1], eff_row_pitch, y_off) &&
+               checked_add(origin[0], y_off, base_xy) &&
+               checked_add(base_xy, z_off, base) &&
+               checked_mul(region[2] - 1, eff_slice_pitch, z_span) &&
+               checked_mul(region[1] - 1, eff_row_pitch, y_span) &&
+               checked_add(z_span, y_span, span) &&
+               checked_add(span, region[0], span) &&
+               checked_add(base, span, end) && end <= buf_size;
+    };
+
+    size_t effective_src_row_pitch, effective_src_slice_pitch, src_base;
+    size_t effective_dst_row_pitch, effective_dst_slice_pitch, dst_base;
+    if (!compute_bounds(src_origin, src_row_pitch, src_slice_pitch,
+                        src_buf_size, effective_src_row_pitch,
+                        effective_src_slice_pitch, src_base) ||
+        !compute_bounds(dst_origin, dst_row_pitch, dst_slice_pitch,
+                        dst_buf_size, effective_dst_row_pitch,
+                        effective_dst_slice_pitch, dst_base)) {
+        return CL_INVALID_VALUE;
+    }
+
+    bool rows_contiguous =
+        (region[1] == 1) || ((effective_src_row_pitch == region[0]) &&
+                             (effective_dst_row_pitch == region[0]));
+    bool slices_contiguous =
+        rows_contiguous &&
+        ((region[2] == 1) ||
+         ((effective_src_slice_pitch == region[1] * region[0]) &&
+          (effective_dst_slice_pitch == region[1] * region[0])));
+
+    copy_regions.clear();
+    if (slices_contiguous) {
+        copy_regions.push_back(
+            {src_base, dst_base, region[0] * region[1] * region[2]});
+    } else if (rows_contiguous) {
+        copy_regions.reserve(region[2]);
+        size_t slice_size = region[0] * region[1];
+        for (size_t slice = 0; slice < region[2]; slice++) {
+            copy_regions.push_back(
+                {src_base + slice * effective_src_slice_pitch,
+                 dst_base + slice * effective_dst_slice_pitch, slice_size});
+        }
+    } else {
+        copy_regions.reserve(region[2] * region[1]);
+        for (size_t slice = 0; slice < region[2]; slice++) {
+            size_t src_slice_off = src_base + slice * effective_src_slice_pitch;
+            size_t dst_slice_off = dst_base + slice * effective_dst_slice_pitch;
+            for (size_t row = 0; row < region[1]; row++) {
+                copy_regions.push_back(
+                    {src_slice_off + row * effective_src_row_pitch,
+                     dst_slice_off + row * effective_dst_row_pitch, region[0]});
+            }
+        }
+    }
+    return CL_SUCCESS;
+}
+
+static bool
+buffer_copy_regions_overlap(const cvk_buffer* srcbuf, const cvk_buffer* dstbuf,
+                            const std::vector<VkBufferCopy>& regions) {
+    if (srcbuf->vulkan_buffer() != dstbuf->vulkan_buffer()) {
+        return false;
+    }
+    VkDeviceSize src_base = srcbuf->vulkan_buffer_offset();
+    VkDeviceSize dst_base = dstbuf->vulkan_buffer_offset();
+    size_t i = 0;
+    size_t j = 0;
+    while (i < regions.size() && j < regions.size()) {
+        VkDeviceSize s_start = src_base + regions[i].srcOffset;
+        VkDeviceSize s_end = s_start + regions[i].size;
+        VkDeviceSize d_start = dst_base + regions[j].dstOffset;
+        VkDeviceSize d_end = d_start + regions[j].size;
+        if (s_start < d_end && d_start < s_end) {
+            return true;
+        }
+        if (s_end <= d_start) {
+            i++;
+        } else {
+            j++;
+        }
+    }
+    return false;
+}
+
+static cl_int
+cvk_enqueue_copy_buffer(cvk_command_queue* command_queue,
+                        cl_command_type command_type, cvk_buffer* src,
+                        cvk_buffer* dst, size_t src_offset, size_t dst_offset,
+                        size_t size, cl_uint num_events_in_wait_list,
+                        const cl_event* event_wait_list, cl_event* event) {
+    if (!src->is_host_visible() || !dst->is_host_visible()) {
+        auto cmd = new cvk_command_buffer_device_copy(
+            command_type, command_queue, src, dst, src_offset, dst_offset,
+            size);
+        return command_queue->enqueue_command_with_deps(
+            cmd, num_events_in_wait_list, event_wait_list, event);
+    }
+
+    auto cmd = new cvk_command_copy_buffer(command_queue, command_type, src,
+                                           dst, src_offset, dst_offset, size);
+    return command_queue->enqueue_command_with_deps(
+        cmd, num_events_in_wait_list, event_wait_list, event);
+}
+
+static cl_int
+cvk_enqueue_fill_buffer(cvk_command_queue* command_queue,
+                        cl_command_type command_type, cvk_buffer* dstbuf,
+                        size_t offset, size_t size, const void* pattern,
+                        size_t pattern_size, cl_uint num_events_in_wait_list,
+                        const cl_event* event_wait_list, cl_event* event) {
+    if (!dstbuf->is_host_visible()) {
+        if (size == 0) {
+            return CL_INVALID_VALUE;
+        }
+        cl_int err;
+        auto staging =
+            cvk_create_staging_buffer(command_queue->context(), size, &err);
+        if (err != CL_SUCCESS) {
+            return err;
+        }
+
+        auto cmd_fill =
+            new cvk_command_fill_buffer(command_queue, staging, 0, size,
+                                        pattern, pattern_size, command_type);
+        auto cmd_copy = new cvk_command_buffer_device_copy(
+            command_type, command_queue, staging, dstbuf, 0, offset, size);
+        return cvk_enqueue_command_chain(
+            command_queue, command_type, {cmd_fill, cmd_copy},
+            /*blocking=*/false, num_events_in_wait_list, event_wait_list,
+            event);
+    }
+
+    auto cmd = new cvk_command_fill_buffer(command_queue, dstbuf, offset, size,
+                                           pattern, pattern_size, command_type);
+    return command_queue->enqueue_command_with_deps(
+        cmd, num_events_in_wait_list, event_wait_list, event);
+}
+
+static cl_int
+cvk_enqueue_buffer_host_copy(cvk_command_queue* command_queue,
+                             cl_command_type command_type, cvk_buffer* buffer,
+                             bool blocking, size_t offset, size_t size,
+                             const void* ptr, cl_uint num_events_in_wait_list,
+                             const cl_event* event_wait_list, cl_event* event) {
+    if (buffer->is_host_visible()) {
+        auto cmd = new cvk_command_buffer_host_copy(command_queue, command_type,
+                                                    buffer, ptr, offset, size);
+        return command_queue->enqueue_command_with_deps(
+            cmd, blocking, num_events_in_wait_list, event_wait_list, event);
+    }
+
+    if (size == 0) {
+        return CL_INVALID_VALUE;
+    }
+
+    cl_int err;
+    auto staging =
+        cvk_create_staging_buffer(command_queue->context(), size, &err);
+    if (err != CL_SUCCESS) {
+        return err;
+    }
+
+    bool is_write = (command_type == CL_COMMAND_WRITE_BUFFER) ||
+                    (command_type == CL_COMMAND_WRITE_IMAGE);
+
+    if (is_write) {
+        auto cmd_host = new cvk_command_buffer_host_copy(
+            command_queue, command_type, staging, ptr, 0, size);
+        auto cmd_dev = new cvk_command_buffer_device_copy(
+            command_type, command_queue, staging, buffer, 0, offset, size);
+        return cvk_enqueue_command_chain(
+            command_queue, command_type, {cmd_host, cmd_dev}, blocking,
+            num_events_in_wait_list, event_wait_list, event);
+    }
+
+    auto cmd_dev = new cvk_command_buffer_device_copy(
+        command_type, command_queue, buffer, staging, offset, 0, size);
+    auto cmd_host = new cvk_command_buffer_host_copy(
+        command_queue, command_type, staging, ptr, 0, size);
+    return cvk_enqueue_command_chain(
+        command_queue, command_type, {cmd_dev, cmd_host}, blocking,
+        num_events_in_wait_list, event_wait_list, event);
+}
+
 cl_int CLVK_API_CALL clEnqueueReadBuffer(cl_command_queue cq, cl_mem buf,
                                          cl_bool blocking_read, size_t offset,
                                          size_t size, void* ptr,
@@ -3580,14 +3890,10 @@ cl_int CLVK_API_CALL clEnqueueReadBuffer(cl_command_queue cq, cl_mem buf,
         return CL_INVALID_EVENT_WAIT_LIST;
     }
 
-    auto cmd = new cvk_command_buffer_host_copy(
+    return cvk_enqueue_buffer_host_copy(
         command_queue, CL_COMMAND_READ_BUFFER, static_cast<cvk_buffer*>(buffer),
-        ptr, offset, size);
-
-    auto err = command_queue->enqueue_command_with_deps(
-        cmd, blocking_read, num_events_in_wait_list, event_wait_list, event);
-
-    return err;
+        blocking_read, offset, size, ptr, num_events_in_wait_list,
+        event_wait_list, event);
 }
 
 cl_int CLVK_API_CALL clEnqueueWriteBuffer(cl_command_queue cq, cl_mem buf,
@@ -3624,14 +3930,10 @@ cl_int CLVK_API_CALL clEnqueueWriteBuffer(cl_command_queue cq, cl_mem buf,
         return CL_INVALID_EVENT_WAIT_LIST;
     }
 
-    auto cmd = new cvk_command_buffer_host_copy(
+    return cvk_enqueue_buffer_host_copy(
         command_queue, CL_COMMAND_WRITE_BUFFER,
-        static_cast<cvk_buffer*>(buffer), ptr, offset, size);
-
-    auto err = command_queue->enqueue_command_with_deps(
-        cmd, blocking_write, num_events_in_wait_list, event_wait_list, event);
-
-    return err;
+        static_cast<cvk_buffer*>(buffer), blocking_write, offset, size, ptr,
+        num_events_in_wait_list, event_wait_list, event);
 }
 
 cl_int CLVK_API_CALL clEnqueueReadBufferRect(
@@ -3675,6 +3977,42 @@ cl_int CLVK_API_CALL clEnqueueReadBufferRect(
 
     if (!is_valid_event_wait_list(num_events_in_wait_list, event_wait_list)) {
         return CL_INVALID_EVENT_WAIT_LIST;
+    }
+
+    if (!buffer->is_host_visible()) {
+        if (region[0] == 0 || region[1] == 0 || region[2] == 0 ||
+            region[0] > buffer->size() ||
+            region[1] > buffer->size() / region[0] ||
+            region[2] > buffer->size() / (region[0] * region[1])) {
+            return CL_INVALID_VALUE;
+        }
+        size_t staging_size = region[0] * region[1] * region[2];
+        const size_t staging_origin[3] = {0, 0, 0};
+        std::vector<VkBufferCopy> copy_regions;
+        cl_int err = cvk_build_buffer_rect_copy_regions(
+            buffer_origin, staging_origin, region, buffer_row_pitch,
+            buffer_slice_pitch, 0, 0, buffer->size(), staging_size,
+            copy_regions);
+        if (err != CL_SUCCESS) {
+            return err;
+        }
+
+        auto staging = cvk_create_staging_buffer(command_queue->context(),
+                                                 staging_size, &err);
+        if (err != CL_SUCCESS) {
+            return err;
+        }
+
+        auto cmd_dev = new cvk_command_buffer_device_copy(
+            CL_COMMAND_READ_BUFFER_RECT, command_queue, buffer, staging,
+            std::move(copy_regions));
+        auto cmd_host = new cvk_command_copy_host_buffer_rect(
+            command_queue, CL_COMMAND_READ_BUFFER_RECT, staging, ptr,
+            host_origin, staging_origin, region, host_row_pitch,
+            host_slice_pitch, 0, 0);
+        return cvk_enqueue_command_chain(
+            command_queue, CL_COMMAND_READ_BUFFER_RECT, {cmd_dev, cmd_host},
+            blocking_read, num_events_in_wait_list, event_wait_list, event);
     }
 
     auto cmd = new cvk_command_copy_host_buffer_rect(
@@ -3729,6 +4067,41 @@ cl_int CLVK_API_CALL clEnqueueWriteBufferRect(
 
     if (!is_valid_event_wait_list(num_events_in_wait_list, event_wait_list)) {
         return CL_INVALID_EVENT_WAIT_LIST;
+    }
+
+    if (!buffer->is_host_visible()) {
+        if (region[0] == 0 || region[1] == 0 || region[2] == 0 ||
+            region[0] > buffer->size() ||
+            region[1] > buffer->size() / region[0] ||
+            region[2] > buffer->size() / (region[0] * region[1])) {
+            return CL_INVALID_VALUE;
+        }
+        size_t staging_size = region[0] * region[1] * region[2];
+        const size_t staging_origin[3] = {0, 0, 0};
+        std::vector<VkBufferCopy> copy_regions;
+        cl_int err = cvk_build_buffer_rect_copy_regions(
+            staging_origin, buffer_origin, region, 0, 0, buffer_row_pitch,
+            buffer_slice_pitch, staging_size, buffer->size(), copy_regions);
+        if (err != CL_SUCCESS) {
+            return err;
+        }
+
+        auto staging = cvk_create_staging_buffer(command_queue->context(),
+                                                 staging_size, &err);
+        if (err != CL_SUCCESS) {
+            return err;
+        }
+
+        auto cmd_host = new cvk_command_copy_host_buffer_rect(
+            command_queue, CL_COMMAND_WRITE_BUFFER_RECT, staging,
+            const_cast<void*>(ptr), host_origin, staging_origin, region,
+            host_row_pitch, host_slice_pitch, 0, 0);
+        auto cmd_dev = new cvk_command_buffer_device_copy(
+            CL_COMMAND_WRITE_BUFFER_RECT, command_queue, staging, buffer,
+            std::move(copy_regions));
+        return cvk_enqueue_command_chain(
+            command_queue, CL_COMMAND_WRITE_BUFFER_RECT, {cmd_host, cmd_dev},
+            blocking_write, num_events_in_wait_list, event_wait_list, event);
     }
 
     auto cmd = new cvk_command_copy_host_buffer_rect(
@@ -3798,12 +4171,10 @@ cl_int CLVK_API_CALL clEnqueueFillBuffer(
 
     // TODO check sub-buffer alignment
 
-    auto cmd = new cvk_command_fill_buffer(
-        command_queue, static_cast<cvk_buffer*>(buffer), offset, size, pattern,
-        pattern_size, CL_COMMAND_FILL_BUFFER);
-
-    return command_queue->enqueue_command_with_deps(
-        cmd, num_events_in_wait_list, event_wait_list, event);
+    return cvk_enqueue_fill_buffer(
+        command_queue, CL_COMMAND_FILL_BUFFER, static_cast<cvk_buffer*>(buffer),
+        offset, size, pattern, pattern_size, num_events_in_wait_list,
+        event_wait_list, event);
 }
 
 cl_int CLVK_API_CALL clEnqueueCopyBuffer(cl_command_queue cq, cl_mem srcbuf,
@@ -3847,13 +4218,11 @@ cl_int CLVK_API_CALL clEnqueueCopyBuffer(cl_command_queue cq, cl_mem srcbuf,
         return CL_INVALID_EVENT_WAIT_LIST;
     }
 
-    auto cmd = new cvk_command_copy_buffer(
+    return cvk_enqueue_copy_buffer(
         command_queue, CL_COMMAND_COPY_BUFFER,
         static_cast<cvk_buffer*>(src_buffer),
-        static_cast<cvk_buffer*>(dst_buffer), src_offset, dst_offset, size);
-
-    return command_queue->enqueue_command_with_deps(
-        cmd, num_events_in_wait_list, event_wait_list, event);
+        static_cast<cvk_buffer*>(dst_buffer), src_offset, dst_offset, size,
+        num_events_in_wait_list, event_wait_list, event);
 }
 
 cl_int CLVK_API_CALL clEnqueueCopyBufferRect(
@@ -3934,6 +4303,25 @@ cl_int CLVK_API_CALL clEnqueueCopyBufferRect(
     //
     auto srcbuf = static_cast<cvk_buffer*>(src_buffer);
     auto dstbuf = static_cast<cvk_buffer*>(dst_buffer);
+    if (!srcbuf->is_host_visible() || !dstbuf->is_host_visible()) {
+        std::vector<VkBufferCopy> copy_regions;
+        cl_int err = cvk_build_buffer_rect_copy_regions(
+            src_origin, dst_origin, region, src_row_pitch, src_slice_pitch,
+            dst_row_pitch, dst_slice_pitch, srcbuf->size(), dstbuf->size(),
+            copy_regions);
+        if (err != CL_SUCCESS) {
+            return err;
+        }
+        if (buffer_copy_regions_overlap(srcbuf, dstbuf, copy_regions)) {
+            return CL_MEM_COPY_OVERLAP;
+        }
+        auto cmd = new cvk_command_buffer_device_copy(
+            CL_COMMAND_COPY_BUFFER_RECT, command_queue, srcbuf, dstbuf,
+            std::move(copy_regions));
+        return command_queue->enqueue_command_with_deps(
+            cmd, num_events_in_wait_list, event_wait_list, event);
+    }
+
     auto cmd = new cvk_command_copy_buffer_rect(
         command_queue, srcbuf, dstbuf, src_origin, dst_origin, region,
         src_row_pitch, src_slice_pitch, dst_row_pitch, dst_slice_pitch);
@@ -3948,8 +4336,8 @@ void* cvk_enqueue_map_buffer(cvk_command_queue* cq, cvk_buffer* buffer,
                              const cl_event* event_wait_list, cl_event* event,
                              cl_int* errcode_ret, cl_command_type type,
                              cvk_image* image = nullptr) {
-    auto cmd = new cvk_command_map_buffer(cq, buffer, offset, size, map_flags,
-                                          type, image);
+    auto cmd = std::make_unique<cvk_command_map_buffer>(
+        cq, buffer, offset, size, map_flags, type, image);
 
     void* map_ptr;
     cl_int err = cmd->build(&map_ptr);
@@ -3961,8 +4349,21 @@ void* cvk_enqueue_map_buffer(cvk_command_queue* cq, cvk_buffer* buffer,
         return nullptr;
     }
 
-    err = cq->enqueue_command_with_deps(
-        cmd, blocking_map, num_events_in_wait_list, event_wait_list, event);
+    if (!buffer->is_host_visible() &&
+        (map_flags & CL_MAP_WRITE_INVALIDATE_REGION) == 0) {
+        cvk_buffer* staging = cmd->staging_buffer();
+        auto cmd_copy = new cvk_command_buffer_device_copy(
+            type, cq, buffer, staging, offset, 0, size);
+        err = cvk_enqueue_command_chain(cq, type, {cmd_copy, cmd.release()},
+                                        blocking_map, num_events_in_wait_list,
+                                        event_wait_list, event);
+        *errcode_ret = err;
+        return err == CL_SUCCESS ? map_ptr : nullptr;
+    }
+
+    err = cq->enqueue_command_with_deps(cmd.release(), blocking_map,
+                                        num_events_in_wait_list,
+                                        event_wait_list, event);
 
     *errcode_ret = err;
 
@@ -4142,6 +4543,44 @@ cl_int cvk_enqueue_unmap_image(cvk_command_queue* cq, cvk_image* image,
     return CL_SUCCESS;
 }
 
+static cl_int cvk_enqueue_unmap_buffer(cvk_command_queue* cq,
+                                       cvk_buffer* buffer, void* mapped_ptr,
+                                       cl_uint num_events_in_wait_list,
+                                       const cl_event* event_wait_list,
+                                       cl_event* event) {
+    if (buffer->is_host_visible()) {
+        auto cmd =
+            std::make_unique<cvk_command_unmap_buffer>(cq, buffer, mapped_ptr);
+        return cq->enqueue_command_with_deps(
+            cmd.release(), num_events_in_wait_list, event_wait_list, event);
+    }
+
+    auto mapping_opt = buffer->find_mapping(mapped_ptr);
+    if (!mapping_opt.has_value()) {
+        return CL_INVALID_VALUE;
+    }
+    const auto& mapping = mapping_opt.value();
+
+    cvk_buffer_holder staging(mapping.staging_buffer);
+    bool needs_copy =
+        (mapping.flags & (CL_MAP_WRITE | CL_MAP_WRITE_INVALIDATE_REGION)) != 0;
+
+    auto cmd_unmap =
+        std::make_unique<cvk_command_unmap_buffer>(cq, buffer, mapped_ptr);
+    if (!needs_copy) {
+        return cq->enqueue_command_with_deps(cmd_unmap.release(),
+                                             num_events_in_wait_list,
+                                             event_wait_list, event);
+    }
+
+    auto cmd_copy = new cvk_command_buffer_device_copy(
+        CL_COMMAND_UNMAP_MEM_OBJECT, cq, staging, buffer, 0, mapping.offset,
+        mapping.size);
+    return cvk_enqueue_command_chain(
+        cq, CL_COMMAND_UNMAP_MEM_OBJECT, {cmd_unmap.release(), cmd_copy},
+        /*blocking=*/false, num_events_in_wait_list, event_wait_list, event);
+}
+
 cl_int CLVK_API_CALL clEnqueueUnmapMemObject(cl_command_queue cq, cl_mem mem,
                                              void* mapped_ptr,
                                              cl_uint num_events_in_wait_list,
@@ -4167,10 +4606,9 @@ cl_int CLVK_API_CALL clEnqueueUnmapMemObject(cl_command_queue cq, cl_mem mem,
         auto image = static_cast<cvk_image*>(memobj);
         if (image->is_backed_by_buffer_view()) {
             auto buffer = static_cast<cvk_buffer*>(image->buffer());
-            auto cmd =
-                new cvk_command_unmap_buffer(command_queue, buffer, mapped_ptr);
-            return command_queue->enqueue_command_with_deps(
-                cmd, num_events_in_wait_list, event_wait_list, event);
+            return cvk_enqueue_unmap_buffer(command_queue, buffer, mapped_ptr,
+                                            num_events_in_wait_list,
+                                            event_wait_list, event);
         } else {
             return cvk_enqueue_unmap_image(command_queue, image, mapped_ptr,
                                            true, false, num_events_in_wait_list,
@@ -4178,10 +4616,9 @@ cl_int CLVK_API_CALL clEnqueueUnmapMemObject(cl_command_queue cq, cl_mem mem,
         }
     } else {
         auto buffer = static_cast<cvk_buffer*>(memobj);
-        auto cmd = std::make_unique<cvk_command_unmap_buffer>(
-            command_queue, buffer, mapped_ptr);
-        return command_queue->enqueue_command_with_deps(
-            cmd.release(), num_events_in_wait_list, event_wait_list, event);
+        return cvk_enqueue_unmap_buffer(command_queue, buffer, mapped_ptr,
+                                        num_events_in_wait_list,
+                                        event_wait_list, event);
     }
 }
 
@@ -5203,12 +5640,11 @@ cl_int cvk_enqueue_image_copy(
 
     auto img = static_cast<cvk_image*>(image);
     if (img->is_backed_by_buffer_view()) {
-        auto cmd = new cvk_command_buffer_host_copy(
-            queue, command_type, static_cast<cvk_buffer*>(img->buffer()), ptr,
-            origin[0] * img->element_size(), region[0] * img->element_size());
-        auto err = queue->enqueue_command_with_deps(
-            cmd, blocking, num_events_in_wait_list, event_wait_list, event);
-        return err;
+        return cvk_enqueue_buffer_host_copy(
+            queue, command_type, static_cast<cvk_buffer*>(img->buffer()),
+            blocking, origin[0] * img->element_size(),
+            region[0] * img->element_size(), ptr, num_events_in_wait_list,
+            event_wait_list, event);
     }
 
     // Create image map command
@@ -5480,16 +5916,14 @@ clEnqueueCopyImage(cl_command_queue cq, cl_mem src_image, cl_mem dst_image,
 
     if (src_img->is_backed_by_buffer_view() &&
         dst_img->is_backed_by_buffer_view()) {
-        auto cmd = new cvk_command_copy_buffer(
+        return cvk_enqueue_copy_buffer(
             command_queue, CL_COMMAND_COPY_IMAGE,
             static_cast<cvk_buffer*>(src_img->buffer()),
             static_cast<cvk_buffer*>(dst_img->buffer()),
             src_origin[0] * src_img->element_size(),
             dst_origin[0] * dst_img->element_size(),
-            region[0] * src_img->element_size());
-
-        return command_queue->enqueue_command_with_deps(
-            cmd, num_events_in_wait_list, event_wait_list, event);
+            region[0] * src_img->element_size(), num_events_in_wait_list,
+            event_wait_list, event);
     } else if (src_img->is_backed_by_buffer_view()) {
         auto cmd = std::make_unique<cvk_command_buffer_image_copy>(
             CL_COMMAND_COPY_IMAGE, CL_COMMAND_COPY_BUFFER_TO_IMAGE,
@@ -5575,13 +6009,12 @@ cl_int CLVK_API_CALL clEnqueueFillImage(
     img->prepare_fill_pattern(fill_color, pattern, &pattern_size);
 
     if (img->is_backed_by_buffer_view()) {
-        auto cmd = new cvk_command_fill_buffer(
-            command_queue, static_cast<cvk_buffer*>(img->buffer()),
+        return cvk_enqueue_fill_buffer(
+            command_queue, CL_COMMAND_FILL_IMAGE,
+            static_cast<cvk_buffer*>(img->buffer()),
             origin[0] * img->element_size(), region[0] * img->element_size(),
-            pattern.data(), pattern_size, CL_COMMAND_FILL_IMAGE);
-
-        return command_queue->enqueue_command_with_deps(
-            cmd, num_events_in_wait_list, event_wait_list, event);
+            pattern.data(), pattern_size, num_events_in_wait_list,
+            event_wait_list, event);
     }
 
     // Create image map command
@@ -5696,14 +6129,12 @@ cl_int CLVK_API_CALL clEnqueueCopyImageToBuffer(
     std::array<size_t, 3> reg = {region[0], region[1], region[2]};
 
     if (image->is_backed_by_buffer_view()) {
-        auto cmd = new cvk_command_copy_buffer(
+        return cvk_enqueue_copy_buffer(
             command_queue, CL_COMMAND_COPY_IMAGE_TO_BUFFER,
             static_cast<cvk_buffer*>(image->buffer()), buffer,
             src_origin[0] * image->element_size(), dst_offset,
-            region[0] * image->element_size());
-
-        return command_queue->enqueue_command_with_deps(
-            cmd, num_events_in_wait_list, event_wait_list, event);
+            region[0] * image->element_size(), num_events_in_wait_list,
+            event_wait_list, event);
     } else {
         auto cmd = std::make_unique<cvk_command_buffer_image_copy>(
             CL_COMMAND_COPY_IMAGE_TO_BUFFER, command_queue, buffer, image,
@@ -5783,14 +6214,12 @@ cl_int CLVK_API_CALL clEnqueueCopyBufferToImage(
     std::array<size_t, 3> reg = {region[0], region[1], region[2]};
 
     if (image->is_backed_by_buffer_view()) {
-        auto cmd = new cvk_command_copy_buffer(
+        return cvk_enqueue_copy_buffer(
             command_queue, CL_COMMAND_COPY_BUFFER_TO_IMAGE, buffer,
             static_cast<cvk_buffer*>(image->buffer()), src_offset,
             dst_origin[0] * image->element_size(),
-            region[0] * image->element_size());
-
-        return command_queue->enqueue_command_with_deps(
-            cmd, num_events_in_wait_list, event_wait_list, event);
+            region[0] * image->element_size(), num_events_in_wait_list,
+            event_wait_list, event);
     } else {
         auto cmd = std::make_unique<cvk_command_buffer_image_copy>(
             CL_COMMAND_COPY_BUFFER_TO_IMAGE, command_queue, buffer, image,

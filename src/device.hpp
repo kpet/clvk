@@ -170,10 +170,19 @@ struct cvk_device : public _cl_device_id,
                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
 
+    CHECK_RETURN bool memory_index_is_host_visible(uint32_t index) const {
+        if (index >= m_mem_properties.memoryTypeCount) {
+            return false;
+        }
+        return m_mem_properties.memoryTypes[index].propertyFlags &
+               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    }
+
     struct allocation_parameters {
         VkDeviceSize size;
         uint32_t memory_type_index;
         bool memory_coherent;
+        bool memory_host_visible;
     };
 
     static constexpr VkMemoryPropertyFlags image_supported_memory_types[] = {
@@ -208,6 +217,8 @@ struct cvk_device : public _cl_device_id,
         ret.memory_type_index =
             memory_type_index_for_image(memreqs.memoryTypeBits);
         ret.memory_coherent = memory_index_is_coherent(ret.memory_type_index);
+        ret.memory_host_visible =
+            memory_index_is_host_visible(ret.memory_type_index);
 
         return ret;
     }
@@ -230,6 +241,8 @@ struct cvk_device : public _cl_device_id,
         ret.memory_type_index =
             memory_type_index_for_buffer(memreqs.memoryTypeBits);
         ret.memory_coherent = memory_index_is_coherent(ret.memory_type_index);
+        ret.memory_host_visible =
+            memory_index_is_host_visible(ret.memory_type_index);
 
         return ret;
     }
