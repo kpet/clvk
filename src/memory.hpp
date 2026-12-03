@@ -25,10 +25,14 @@
 struct cvk_memory_allocation {
 
     cvk_memory_allocation(VkDevice dev, VkDeviceSize size, uint32_t type_index,
-                          bool coherent, bool keep_mapping)
+                          bool coherent, bool keep_mapping,
+                          VkDeviceSize non_coherent_atom_size)
         : m_device(dev), m_size(size), m_memory(VK_NULL_HANDLE),
           m_memory_type_index(type_index), m_coherent(coherent),
-          m_keep_mapping(keep_mapping), m_map_ptr(nullptr) {}
+          m_keep_mapping(keep_mapping),
+          m_non_coherent_atom_size(
+              std::max<VkDeviceSize>(1, non_coherent_atom_size)),
+          m_map_ptr(nullptr) {}
 
     ~cvk_memory_allocation() {
         if (m_keep_mapping && m_map_ptr != nullptr) {
@@ -55,22 +59,52 @@ struct cvk_memory_allocation {
     }
 
     void invalidate(VkDeviceSize offset, VkDeviceSize size) {
-        if (!m_coherent) {
+        if (!m_coherent && size > 0) {
             TRACE_BEGIN("invalidate_memory", "offset", offset, "size", size);
-            const VkMappedMemoryRange range = {
-                VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, m_memory,
-                offset, size};
+            const VkMappedMemoryRange range = aligned_range(offset, size);
             vkInvalidateMappedMemoryRanges(m_device, 1, &range);
             TRACE_END();
         }
     }
 
+    void invalidate_unaligned_boundaries(VkDeviceSize offset,
+                                         VkDeviceSize size) {
+        if (m_coherent || size == 0 || m_non_coherent_atom_size <= 1) {
+            return;
+        }
+        CVK_ASSERT(offset < m_size);
+        VkMappedMemoryRange ranges[2];
+        uint32_t count = 0;
+
+        VkDeviceSize head_offset =
+            (offset / m_non_coherent_atom_size) * m_non_coherent_atom_size;
+        if (head_offset != offset) {
+            ranges[count++] =
+                aligned_range(head_offset, m_non_coherent_atom_size);
+        }
+
+        if (size < m_size - offset) {
+            VkDeviceSize end = offset + size;
+            VkDeviceSize tail_offset =
+                (end / m_non_coherent_atom_size) * m_non_coherent_atom_size;
+            if (tail_offset != end &&
+                (count == 0 || tail_offset != head_offset)) {
+                ranges[count++] =
+                    aligned_range(tail_offset, m_non_coherent_atom_size);
+            }
+        }
+
+        if (count > 0) {
+            TRACE_BEGIN("invalidate_memory", "offset", offset, "size", size);
+            vkInvalidateMappedMemoryRanges(m_device, count, ranges);
+            TRACE_END();
+        }
+    }
+
     void flush(VkDeviceSize offset, VkDeviceSize size) {
-        if (!m_coherent) {
+        if (!m_coherent && size > 0) {
             TRACE_BEGIN("flush_memory", "offset", offset, "size", size);
-            const VkMappedMemoryRange range = {
-                VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, m_memory,
-                offset, size};
+            const VkMappedMemoryRange range = aligned_range(offset, size);
             vkFlushMappedMemoryRanges(m_device, 1, &range);
             TRACE_END();
         }
@@ -88,18 +122,36 @@ struct cvk_memory_allocation {
     void unmap() {
         if (!m_keep_mapping) {
             vkUnmapMemory(m_device, m_memory);
+            m_map_ptr = nullptr;
         }
     }
 
     VkDeviceMemory vulkan_memory() { return m_memory; }
 
 private:
+    VkMappedMemoryRange aligned_range(VkDeviceSize offset,
+                                      VkDeviceSize size) const {
+        CVK_ASSERT(offset < m_size);
+        VkDeviceSize aligned_offset =
+            (offset / m_non_coherent_atom_size) * m_non_coherent_atom_size;
+        VkDeviceSize aligned_end = m_size;
+        if (size < m_size - offset) {
+            VkDeviceSize end = offset + size;
+            aligned_end = std::min(ceil_div(end, m_non_coherent_atom_size) *
+                                       m_non_coherent_atom_size,
+                                   m_size);
+        }
+        return {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, m_memory,
+                aligned_offset, aligned_end - aligned_offset};
+    }
+
     VkDevice m_device;
     VkDeviceSize m_size;
     VkDeviceMemory m_memory;
     uint32_t m_memory_type_index;
     bool m_coherent;
     bool m_keep_mapping;
+    VkDeviceSize m_non_coherent_atom_size;
     void* m_map_ptr;
 };
 
@@ -255,13 +307,20 @@ struct cvk_mem : public _cl_mem, api_object<object_magic::memory_object> {
         invalidate_memory(0, m_size);
         return true;
     }
-    bool CHECK_RETURN map_write_only() { return map_memory(); }
     bool CHECK_RETURN map_to_read(VkDeviceSize offset, VkDeviceSize size) {
         auto ret = map_memory();
         if (!ret) {
             return ret;
         }
         invalidate_memory(offset, size);
+        return true;
+    }
+    bool CHECK_RETURN map_to_write(VkDeviceSize offset, VkDeviceSize size) {
+        auto ret = map_memory();
+        if (!ret) {
+            return ret;
+        }
+        invalidate_unaligned_boundaries(offset, size);
         return true;
     }
     void unmap() {
@@ -286,19 +345,23 @@ struct cvk_mem : public _cl_mem, api_object<object_magic::memory_object> {
 
     bool CHECK_RETURN copy_to(cvk_mem* dst, size_t src_offset,
                               size_t dst_offset, size_t size) {
-        if (map_to_read(src_offset, size) && dst->map_write_only()) {
-            void* src_ptr = pointer_offset(m_map_ptr, src_offset);
-            void* dst_ptr = pointer_offset(dst->host_va(), dst_offset);
-            memcpy(dst_ptr, src_ptr, size);
-            dst->unmap_to_write(dst_offset, size);
-            unmap_read_only();
-            return true;
+        if (!map_to_read(src_offset, size)) {
+            return false;
         }
-        return false;
+        if (!dst->map_to_write(dst_offset, size)) {
+            unmap_read_only();
+            return false;
+        }
+        void* src_ptr = pointer_offset(m_map_ptr, src_offset);
+        void* dst_ptr = pointer_offset(dst->host_va(), dst_offset);
+        memcpy(dst_ptr, src_ptr, size);
+        dst->unmap_to_write(dst_offset, size);
+        unmap_read_only();
+        return true;
     }
 
     bool CHECK_RETURN copy_from(const void* src, size_t offset, size_t size) {
-        if (map_write_only()) {
+        if (map_to_write(offset, size)) {
             void* dst = pointer_offset(m_map_ptr, offset);
             memcpy(dst, src, size);
             unmap_to_write(offset, size);
@@ -314,6 +377,8 @@ struct cvk_mem : public _cl_mem, api_object<object_magic::memory_object> {
 private:
     bool CHECK_RETURN map_memory();
     void unmap_memory();
+    void invalidate_unaligned_boundaries(VkDeviceSize offset,
+                                         VkDeviceSize size);
     void flush_memory(VkDeviceSize offset, VkDeviceSize size);
 
     cl_mem_object_type m_type;

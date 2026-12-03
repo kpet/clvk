@@ -163,6 +163,9 @@ struct cvk_device : public _cl_device_id,
     }
 
     CHECK_RETURN bool memory_index_is_coherent(uint32_t index) const {
+        if (index >= m_mem_properties.memoryTypeCount) {
+            return false;
+        }
         return m_mem_properties.memoryTypes[index].propertyFlags &
                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }

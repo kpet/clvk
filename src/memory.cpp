@@ -72,6 +72,16 @@ void cvk_mem::invalidate_memory(VkDeviceSize offset, VkDeviceSize size) {
     }
 }
 
+void cvk_mem::invalidate_unaligned_boundaries(VkDeviceSize offset,
+                                              VkDeviceSize size) {
+    if (m_parent != nullptr) {
+        m_parent->invalidate_unaligned_boundaries(offset + m_parent_offset,
+                                                  size);
+    } else {
+        m_memory->invalidate_unaligned_boundaries(offset, size);
+    }
+}
+
 void cvk_mem::flush_memory(VkDeviceSize offset, VkDeviceSize size) {
     if (m_parent != nullptr) {
         m_parent->flush_memory(offset + m_parent_offset, size);
@@ -128,7 +138,8 @@ bool cvk_buffer::init() {
     // Allocate memory
     m_memory = std::make_shared<cvk_memory_allocation>(
         vkdev, params.size, params.memory_type_index, params.memory_coherent,
-        device->keep_memory_allocations_mapped());
+        device->keep_memory_allocations_mapped(),
+        device->vulkan_limits().nonCoherentAtomSize);
     res = m_memory->allocate(device->uses_physical_addressing());
 
     if (res != VK_SUCCESS) {
@@ -467,9 +478,10 @@ cl_int cvk_image::init_vulkan_image() {
     }
 
     // Allocate memory
-    m_memory = std::make_unique<cvk_memory_allocation>(
+    m_memory = std::make_shared<cvk_memory_allocation>(
         vkdev, params.size, params.memory_type_index, params.memory_coherent,
-        device->keep_memory_allocations_mapped());
+        device->keep_memory_allocations_mapped(),
+        device->vulkan_limits().nonCoherentAtomSize);
 
     res = m_memory->allocate(device->uses_physical_addressing());
 
