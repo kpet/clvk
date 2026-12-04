@@ -1319,7 +1319,6 @@ struct memobj_map_holder {
     {
         read_write,
         read_only,
-        write_only,
     };
     memobj_map_holder(cvk_mem* memobj, enum access access)
         : m_mem(memobj), m_mapped(false), m_access(access) {
@@ -1336,11 +1335,7 @@ struct memobj_map_holder {
     }
 
     bool CHECK_RETURN map() {
-        if (m_access == access::write_only) {
-            m_mapped = m_mem->map_write_only();
-        } else {
-            m_mapped = m_mem->map();
-        }
+        m_mapped = m_mem->map();
         return m_mapped;
     }
 
@@ -1417,7 +1412,7 @@ cl_int cvk_command_copy_buffer_rect::do_action() {
     memobj_map_holder src_map_holder{m_src_buffer,
                                      memobj_map_holder::access::read_only};
     memobj_map_holder dst_map_holder{m_dst_buffer,
-                                     memobj_map_holder::access::write_only};
+                                     memobj_map_holder::access::read_write};
 
     if (!src_map_holder.map()) {
         return CL_OUT_OF_RESOURCES;
@@ -1456,10 +1451,7 @@ void memset_multi(void* dst, void* pattern_ptr, size_t size) {
 } // namespace
 
 cl_int cvk_command_fill_buffer::do_action() {
-    memobj_map_holder map_holder{m_buffer,
-                                 memobj_map_holder::access::write_only};
-
-    if (!map_holder.map()) {
+    if (!m_buffer->map_to_write(m_offset, m_size)) {
         return CL_OUT_OF_RESOURCES;
     }
 
@@ -1482,6 +1474,8 @@ cl_int cvk_command_fill_buffer::do_action() {
             address = pointer_offset(address, m_pattern_size);
         }
     }
+
+    m_buffer->unmap_to_write(m_offset, m_size);
 
     return CL_COMPLETE;
 }
