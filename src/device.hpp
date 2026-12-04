@@ -36,6 +36,10 @@
 struct cvk_vulkan_extension_functions {
     PFN_vkGetCalibratedTimestampsEXT vkGetCalibratedTimestampsEXT;
     PFN_vkGetBufferDeviceAddressKHR vkGetBufferDeviceAddressKHR;
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    PFN_vkGetAndroidHardwareBufferPropertiesANDROID
+        vkGetAndroidHardwareBufferPropertiesANDROID;
+#endif
 };
 
 #define MAKE_NAME_VERSION(major, minor, patch, name)                           \
@@ -163,14 +167,26 @@ struct cvk_device : public _cl_device_id,
     }
 
     CHECK_RETURN bool memory_index_is_coherent(uint32_t index) const {
+        if (index >= m_mem_properties.memoryTypeCount) {
+            return false;
+        }
         return m_mem_properties.memoryTypes[index].propertyFlags &
                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    }
+
+    CHECK_RETURN bool memory_index_is_host_visible(uint32_t index) const {
+        if (index >= m_mem_properties.memoryTypeCount) {
+            return false;
+        }
+        return m_mem_properties.memoryTypes[index].propertyFlags &
+               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     }
 
     struct allocation_parameters {
         VkDeviceSize size;
         uint32_t memory_type_index;
         bool memory_coherent;
+        bool memory_host_visible;
     };
 
     static constexpr VkMemoryPropertyFlags image_supported_memory_types[] = {
@@ -205,6 +221,8 @@ struct cvk_device : public _cl_device_id,
         ret.memory_type_index =
             memory_type_index_for_image(memreqs.memoryTypeBits);
         ret.memory_coherent = memory_index_is_coherent(ret.memory_type_index);
+        ret.memory_host_visible =
+            memory_index_is_host_visible(ret.memory_type_index);
 
         return ret;
     }
@@ -227,6 +245,50 @@ struct cvk_device : public _cl_device_id,
         ret.memory_type_index =
             memory_type_index_for_buffer(memreqs.memoryTypeBits);
         ret.memory_coherent = memory_index_is_coherent(ret.memory_type_index);
+        ret.memory_host_visible =
+            memory_index_is_host_visible(ret.memory_type_index);
+
+        return ret;
+    }
+
+    CHECK_RETURN allocation_parameters select_memory_for_external_buffer(
+        VkDeviceSize allocation_size, uint32_t valid_memory_type_bits) const {
+        uint32_t index = memory_type_index_for_buffer(valid_memory_type_bits);
+        if (index == VK_MAX_MEMORY_TYPES) {
+            index = memory_type_index_for_resource(
+                valid_memory_type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+        }
+        if (index == VK_MAX_MEMORY_TYPES) {
+            index = memory_type_index_for_resource(
+                valid_memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        }
+        if (index == VK_MAX_MEMORY_TYPES) {
+            index =
+                memory_type_index_for_resource(valid_memory_type_bits, 0, 0);
+        }
+
+        allocation_parameters ret;
+        ret.size = allocation_size;
+        ret.memory_type_index = index;
+        ret.memory_coherent = memory_index_is_coherent(index);
+        ret.memory_host_visible = memory_index_is_host_visible(index);
+
+        return ret;
+    }
+
+    CHECK_RETURN allocation_parameters select_memory_for_external_image(
+        VkDeviceSize allocation_size, uint32_t valid_memory_type_bits) const {
+        uint32_t index = memory_type_index_for_image(valid_memory_type_bits);
+        if (index == VK_MAX_MEMORY_TYPES) {
+            index =
+                memory_type_index_for_resource(valid_memory_type_bits, 0, 0);
+        }
+
+        allocation_parameters ret;
+        ret.size = allocation_size;
+        ret.memory_type_index = index;
+        ret.memory_coherent = memory_index_is_coherent(index);
+        ret.memory_host_visible = memory_index_is_host_visible(index);
 
         return ret;
     }
@@ -554,6 +616,19 @@ struct cvk_device : public _cl_device_id,
                             [ext](const cl_name_version& v) {
                                 return strcmp(v.name, ext) == 0;
                             }) != m_extensions.end();
+    }
+
+    const std::vector<cl_external_memory_handle_type_khr>&
+    external_memory_import_handle_types() const {
+        return m_external_memory_import_handle_types;
+    }
+
+    bool supports_external_memory_import_handle_type(
+        cl_external_memory_handle_type_khr handle_type) const {
+        return std::find(m_external_memory_import_handle_types.begin(),
+                         m_external_memory_import_handle_types.end(),
+                         handle_type) !=
+               m_external_memory_import_handle_types.end();
     }
 
     /// Returns true if the device supports the given SPIR-V capability.
@@ -929,6 +1004,8 @@ private:
 
     std::string m_extension_string;
     std::vector<cl_name_version> m_extensions;
+    std::vector<cl_external_memory_handle_type_khr>
+        m_external_memory_import_handle_types;
     std::string m_ils_string;
     std::vector<cl_name_version> m_ils;
     std::vector<cl_name_version> m_opencl_c_versions;
@@ -981,20 +1058,54 @@ static inline cvk_device* icd_downcast(cl_device_id device) {
 
 struct cvk_platform : public _cl_platform_id,
                       object_magic_header<object_magic::platform> {
-    cvk_platform() {
+    cvk_platform() { build_extension_list(); }
+    ~cvk_platform() {
+        for (auto dev : m_devices) {
+            dev->release();
+        }
+    }
+
+    void build_extension_list() {
         m_extensions = {
             MAKE_NAME_VERSION(1, 0, 0, "cl_khr_icd"),
             MAKE_NAME_VERSION(1, 0, 0, "cl_khr_extended_versioning"),
         };
 
+        m_external_memory_import_handle_types.clear();
+        if (!m_devices.empty()) {
+            for (auto handle_type :
+                 m_devices[0]->external_memory_import_handle_types()) {
+                bool all_support = true;
+                for (size_t i = 1; i < m_devices.size(); i++) {
+                    if (!m_devices[i]
+                             ->supports_external_memory_import_handle_type(
+                                 handle_type)) {
+                        all_support = false;
+                        break;
+                    }
+                }
+                if (all_support) {
+                    m_external_memory_import_handle_types.push_back(
+                        handle_type);
+                }
+            }
+        }
+
+        if (!m_external_memory_import_handle_types.empty()) {
+            m_extensions.push_back(MAKE_NAME_VERSION(
+                1, 0, 1, CL_KHR_EXTERNAL_MEMORY_EXTENSION_NAME));
+            if (supports_external_memory_import_handle_type(
+                    CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR)) {
+                m_extensions.push_back(MAKE_NAME_VERSION(
+                    0, 9, 2,
+                    CL_KHR_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME));
+            }
+        }
+
+        m_extension_string.clear();
         for (auto& ext : m_extensions) {
             m_extension_string += ext.name;
             m_extension_string += " ";
-        }
-    }
-    ~cvk_platform() {
-        for (auto dev : m_devices) {
-            dev->release();
         }
     }
 
@@ -1037,6 +1148,19 @@ struct cvk_platform : public _cl_platform_id,
 
     const std::string& extension_string() const { return m_extension_string; }
 
+    const std::vector<cl_external_memory_handle_type_khr>&
+    external_memory_import_handle_types() const {
+        return m_external_memory_import_handle_types;
+    }
+
+    bool supports_external_memory_import_handle_type(
+        cl_external_memory_handle_type_khr handle_type) const {
+        return std::find(m_external_memory_import_handle_types.begin(),
+                         m_external_memory_import_handle_types.end(),
+                         handle_type) !=
+               m_external_memory_import_handle_types.end();
+    }
+
     cl_ulong host_timer_resolution() const {
         for (auto dev : m_devices) {
             if (!dev->has_timer_support()) {
@@ -1049,6 +1173,8 @@ struct cvk_platform : public _cl_platform_id,
 private:
     std::vector<cl_name_version> m_extensions;
     std::string m_extension_string;
+    std::vector<cl_external_memory_handle_type_khr>
+        m_external_memory_import_handle_types;
     std::vector<cvk_device*> m_devices;
 };
 

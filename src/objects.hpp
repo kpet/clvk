@@ -128,6 +128,20 @@ template <typename T> struct refcounted_holder {
         }
     }
 
+    // Take ownership of an existing reference without calling retain().
+    void adopt(T* refc) {
+        if (m_refcounted != nullptr) {
+            m_refcounted->release();
+        }
+        m_refcounted = refc;
+    }
+
+    static refcounted_holder make_adopted(T* refc) {
+        refcounted_holder holder;
+        holder.adopt(refc);
+        return holder;
+    }
+
 private:
     T* m_refcounted;
 };

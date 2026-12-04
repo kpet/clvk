@@ -15,6 +15,7 @@
 #pragma once
 
 #include "cl_headers.hpp"
+#include "vkutils.hpp"
 
 #include <unordered_map>
 
@@ -79,3 +80,8 @@ bool cl_image_format_to_vulkan_format(cl_image_format clformat,
                                       image_format_support* fmt_support,
                                       VkComponentMapping* components_sampled,
                                       VkComponentMapping* components_storage);
+
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+bool ahb_format_to_cl_image_format(uint32_t ahb_format,
+                                   cl_image_format* clformat);
+#endif
