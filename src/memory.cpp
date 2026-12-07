@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cfenv>
 #include <cmath>
 
 #include "image_format.hpp"
@@ -616,6 +617,13 @@ cl_int cvk_image::init() {
     }
 }
 
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS ON
+#elif defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#pragma fenv_access(on)
+#endif
+
 void cvk_image::prepare_fill_pattern(const void* input_pattern,
                                      fill_pattern_array& pattern,
                                      size_t* size_ret) const {
@@ -658,6 +666,7 @@ void cvk_image::prepare_fill_pattern(const void* input_pattern,
     size_t size = element_size();
     *size_ret = size;
 
+    cvk_scoped_rounding_mode rounding_mode(FE_TONEAREST);
     auto normalize = [](float x, float min, float max, float scale) {
         if (std::isnan(x)) {
             return 0.f;
@@ -666,7 +675,7 @@ void cvk_image::prepare_fill_pattern(const void* input_pattern,
         } else if (x > max) {
             x = max;
         }
-        return std::rint(x * scale);
+        return std::rintf(x * scale);
     };
     cl_uchar pat_unorm_int8[4] = {
         static_cast<cl_uchar>(normalize(pat_float[0], 0.f, 1.f, 255.0f)),
@@ -791,3 +800,10 @@ void cvk_image::prepare_fill_pattern(const void* input_pattern,
         CVK_ASSERT(false);
     }
 }
+
+#if defined(__clang__)
+#pragma STDC FENV_ACCESS DEFAULT
+#elif defined(_MSC_VER)
+#pragma fenv_access(off)
+#pragma float_control(pop)
+#endif
