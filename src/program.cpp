@@ -976,14 +976,26 @@ size_t cvk_program::binary_size() const {
     return 0;
 }
 
-static std::string quote_options_for_shell(const std::string& options) {
+static bool should_strip_build_option(const std::string& option) {
+    for (const auto& prefix : config.strip_build_options()) {
+        if (!prefix.empty() && option.find(prefix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::string
+strip_and_quote_options_for_shell(const std::string& options) {
     std::string quoted;
     std::string token;
     bool in_quotes = false;
     auto flush_token = [&]() {
         if (!token.empty()) {
-            quoted += shell_quote_token(token);
-            quoted += ' ';
+            if (!should_strip_build_option(token)) {
+                quoted += shell_quote_token(token);
+                quoted += ' ';
+            }
             token.clear();
         }
     };
@@ -1125,7 +1137,7 @@ std::string cvk_program::prepare_build_options(const cvk_device* device) const {
         options += "-cl-arm-non-uniform-work-group-size";
     }
 
-    return quote_options_for_shell(options);
+    return strip_and_quote_options_for_shell(options);
 }
 
 #if COMPILER_AVAILABLE && defined(CLSPV_ONLINE_COMPILER)
