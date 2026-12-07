@@ -72,6 +72,16 @@ void cvk_mem::invalidate_memory(VkDeviceSize offset, VkDeviceSize size) {
     }
 }
 
+void cvk_mem::invalidate_unaligned_boundaries(VkDeviceSize offset,
+                                              VkDeviceSize size) {
+    if (m_parent != nullptr) {
+        m_parent->invalidate_unaligned_boundaries(offset + m_parent_offset,
+                                                  size);
+    } else {
+        m_memory->invalidate_unaligned_boundaries(offset, size);
+    }
+}
+
 void cvk_mem::flush_memory(VkDeviceSize offset, VkDeviceSize size) {
     if (m_parent != nullptr) {
         m_parent->flush_memory(offset + m_parent_offset, size);
@@ -83,11 +93,14 @@ void cvk_mem::flush_memory(VkDeviceSize offset, VkDeviceSize size) {
 std::unique_ptr<cvk_buffer>
 cvk_buffer::create(cvk_context* context, cl_mem_flags flags, size_t size,
                    void* host_ptr, std::vector<cl_mem_properties>&& properties,
-                   cl_int* errcode_ret) {
+                   cl_int* errcode_ret,
+                   cvk_external_memory_info&& ext_mem_info) {
+    void* ext_handle = ext_mem_info.handle;
     auto buffer = std::make_unique<cvk_buffer>(
-        context, flags, size, host_ptr, nullptr, 0, std::move(properties));
+        context, flags, size, host_ptr, nullptr, 0, std::move(properties),
+        std::move(ext_mem_info));
 
-    if (!buffer->init()) {
+    if (!buffer->init(ext_handle)) {
         *errcode_ret = CL_OUT_OF_RESOURCES;
         return nullptr;
     }
@@ -96,14 +109,27 @@ cvk_buffer::create(cvk_context* context, cl_mem_flags flags, size_t size,
     return buffer;
 }
 
-bool cvk_buffer::init() {
+bool cvk_buffer::init(void* external_memory_handle) {
     auto device = m_context->device();
     auto vkdev = device->vulkan_device();
+
+    const void* buffer_pnext = nullptr;
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    VkExternalMemoryBufferCreateInfo extBufferCreateInfo = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        nullptr,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
+    };
+    if (external_memory_handle_type() ==
+        CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR) {
+        buffer_pnext = &extBufferCreateInfo;
+    }
+#endif
 
     // Create the buffer
     const VkBufferCreateInfo createInfo = {
         VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, // sType
-        nullptr,                              // pNext
+        buffer_pnext,                         // pNext
         0,                                    // flags
         m_size,
         prepare_usage_flags(), // usage
@@ -118,6 +144,102 @@ bool cvk_buffer::init() {
         return false;
     }
 
+    if (is_external_memory()) {
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+        if (external_memory_handle_type() ==
+            CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR) {
+            auto* ahb = static_cast<AHardwareBuffer*>(external_memory_handle);
+
+            VkAndroidHardwareBufferPropertiesANDROID ahb_props = {
+                VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
+                nullptr,
+                0,
+                0,
+            };
+            res = device->vkfns().vkGetAndroidHardwareBufferPropertiesANDROID(
+                vkdev, ahb, &ahb_props);
+            if (res != VK_SUCCESS) {
+                cvk_error_fn(
+                    "vkGetAndroidHardwareBufferPropertiesANDROID failed: %s",
+                    vulkan_error_string(res));
+                return false;
+            }
+
+            VkBufferMemoryRequirementsInfo2 mem_reqs_info = {
+                VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
+                nullptr,
+                m_buffer,
+            };
+            VkMemoryDedicatedRequirements dedicated_reqs = {
+                VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+                nullptr,
+                VK_FALSE,
+                VK_FALSE,
+            };
+            VkMemoryRequirements2 mem_reqs = {
+                VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+                &dedicated_reqs,
+                {},
+            };
+            vkGetBufferMemoryRequirements2(vkdev, &mem_reqs_info, &mem_reqs);
+
+            if (ahb_props.allocationSize < mem_reqs.memoryRequirements.size) {
+                cvk_error_fn(
+                    "AHardwareBuffer allocation size (%llu) is "
+                    "smaller than required buffer size (%llu)",
+                    (unsigned long long)ahb_props.allocationSize,
+                    (unsigned long long)mem_reqs.memoryRequirements.size);
+                return false;
+            }
+
+            uint32_t valid_memory_type_bits =
+                mem_reqs.memoryRequirements.memoryTypeBits &
+                ahb_props.memoryTypeBits;
+            cvk_device::allocation_parameters params =
+                device->select_memory_for_external_buffer(
+                    ahb_props.allocationSize, valid_memory_type_bits);
+            if (params.memory_type_index == VK_MAX_MEMORY_TYPES) {
+                cvk_error_fn("Could not find compatible memory type for AHB "
+                             "buffer (buffer bits = 0x%x, AHB bits = 0x%x)",
+                             mem_reqs.memoryRequirements.memoryTypeBits,
+                             ahb_props.memoryTypeBits);
+                return false;
+            }
+
+            m_memory = std::make_shared<cvk_memory_allocation>(
+                vkdev, params.size, params.memory_type_index,
+                params.memory_coherent, params.memory_host_visible,
+                /*keep_mapping=*/false,
+                device->vulkan_limits().nonCoherentAtomSize);
+
+            VkBuffer dedicated_buffer =
+                dedicated_reqs.requiresDedicatedAllocation ? m_buffer
+                                                           : VK_NULL_HANDLE;
+            res = m_memory->allocate_from_ahb(
+                ahb, VK_NULL_HANDLE, dedicated_buffer,
+                device->uses_physical_addressing());
+            if (res != VK_SUCCESS) {
+                cvk_error_fn("Could not import AHB memory for buffer: %s",
+                             vulkan_error_string(res));
+                return false;
+            }
+
+            res = vkBindBufferMemory(vkdev, m_buffer, m_memory->vulkan_memory(),
+                                     0);
+            if (res != VK_SUCCESS) {
+                cvk_error_fn("Could not bind AHB memory to buffer: %s",
+                             vulkan_error_string(res));
+                return false;
+            }
+
+            return true;
+        }
+#else
+        UNUSED(external_memory_handle);
+#endif
+        return false;
+    }
+
     // Select memory type
     cvk_device::allocation_parameters params =
         device->select_memory_for(m_buffer, flags());
@@ -128,7 +250,8 @@ bool cvk_buffer::init() {
     // Allocate memory
     m_memory = std::make_shared<cvk_memory_allocation>(
         vkdev, params.size, params.memory_type_index, params.memory_coherent,
-        device->keep_memory_allocations_mapped());
+        params.memory_host_visible, device->keep_memory_allocations_mapped(),
+        device->vulkan_limits().nonCoherentAtomSize);
     res = m_memory->allocate(device->uses_physical_addressing());
 
     if (res != VK_SUCCESS) {
@@ -318,15 +441,18 @@ cvk_image* cvk_image::create(cvk_context* ctx, cl_mem_flags flags,
                              const cl_image_desc* desc,
                              const cl_image_format* format, void* host_ptr,
                              std::vector<cl_mem_properties>&& properties,
-                             cl_int* errcode_ret) {
+                             cl_int* errcode_ret,
+                             cvk_external_memory_info&& ext_mem_info) {
+    void* ext_handle = ext_mem_info.handle;
     auto image = std::make_unique<cvk_image>(ctx, flags, desc, format, host_ptr,
-                                             std::move(properties));
+                                             std::move(properties),
+                                             std::move(ext_mem_info));
 
-    *errcode_ret = image->init();
+    *errcode_ret = image->init(ext_handle);
     return *errcode_ret == CL_SUCCESS ? image.release() : nullptr;
 }
 
-cl_int cvk_image::init_vulkan_image() {
+cl_int cvk_image::init_vulkan_image(void* external_memory_handle) {
     // Translate image type and size
     VkImageType image_type;
     VkImageViewType view_type;
@@ -408,9 +534,28 @@ cl_int cvk_image::init_vulkan_image() {
     // Create Image
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     VkImageUsageFlags usage = prepare_usage_flags();
+    const void* image_pnext = nullptr;
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+    VkExternalMemoryImageCreateInfo extImageCreateInfo = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        nullptr,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
+    };
+    if (external_memory_handle_type() ==
+        CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR) {
+        auto* ahb = static_cast<AHardwareBuffer*>(external_memory_handle);
+        AHardwareBuffer_Desc ahb_desc;
+        AHardwareBuffer_describe(ahb, &ahb_desc);
+        if (ahb_desc.usage & AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT) {
+            cvk_error_fn("Protected AHardwareBuffer images are not supported");
+            return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        }
+        image_pnext = &extImageCreateInfo;
+    }
+#endif
     VkImageCreateInfo imageCreateInfo = {
         VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        nullptr,                   // pNext
+        image_pnext,               // pNext
         0,                         // flags
         image_type,                // imageType
         fmt.vkfmt,                 // format
@@ -458,24 +603,82 @@ cl_int cvk_image::init_vulkan_image() {
     }
 
     CVK_ASSERT(m_desc.image_type != CL_MEM_OBJECT_IMAGE1D_BUFFER);
-    // Select memory type
-    cvk_device::allocation_parameters params =
-        device->select_memory_for(m_image);
-    if (params.memory_type_index == VK_MAX_MEMORY_TYPES) {
-        cvk_error_fn("Could not get memory type!");
+    if (is_external_memory()) {
+#ifdef CLVK_ENABLE_ANDROID_HARDWARE_BUFFER
+        if (external_memory_handle_type() ==
+            CL_EXTERNAL_MEMORY_HANDLE_ANDROID_HARDWARE_BUFFER_KHR) {
+            auto* ahb = static_cast<AHardwareBuffer*>(external_memory_handle);
+
+            // Intentionally leave pNext as nullptr rather than chaining
+            // VkAndroidHardwareBufferFormatPropertiesANDROID: we map supported
+            // non-external AHB formats 1:1 to a concrete VkFormat, and drivers
+            // such as Mesa reject CPU-only usage or multi-layer AHBs when
+            // format properties are queried even though importing them works.
+            VkAndroidHardwareBufferPropertiesANDROID ahb_props = {
+                VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
+                nullptr,
+                0,
+                0,
+            };
+            res = device->vkfns().vkGetAndroidHardwareBufferPropertiesANDROID(
+                vkdev, ahb, &ahb_props);
+            if (res != VK_SUCCESS) {
+                cvk_error_fn(
+                    "vkGetAndroidHardwareBufferPropertiesANDROID failed: %s",
+                    vulkan_error_string(res));
+                return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+            }
+
+            cvk_device::allocation_parameters params =
+                device->select_memory_for_external_image(
+                    ahb_props.allocationSize, ahb_props.memoryTypeBits);
+            if (params.memory_type_index == VK_MAX_MEMORY_TYPES) {
+                cvk_error_fn("Could not get memory type for AHB image!");
+                return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+            }
+
+            m_memory = std::make_shared<cvk_memory_allocation>(
+                vkdev, params.size, params.memory_type_index,
+                params.memory_coherent, params.memory_host_visible,
+                /*keep_mapping=*/false,
+                device->vulkan_limits().nonCoherentAtomSize);
+
+            res = m_memory->allocate_from_ahb(ahb, m_image, VK_NULL_HANDLE,
+                                              /*physical_addressing=*/false);
+            if (res != VK_SUCCESS) {
+                cvk_error_fn("Could not import AHB memory for image: %s",
+                             vulkan_error_string(res));
+                return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+            }
+        } else {
+            return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        }
+#else
+        UNUSED(external_memory_handle);
         return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    }
+#endif
+    } else {
+        // Select memory type
+        cvk_device::allocation_parameters params =
+            device->select_memory_for(m_image);
+        if (params.memory_type_index == VK_MAX_MEMORY_TYPES) {
+            cvk_error_fn("Could not get memory type!");
+            return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        }
 
-    // Allocate memory
-    m_memory = std::make_unique<cvk_memory_allocation>(
-        vkdev, params.size, params.memory_type_index, params.memory_coherent,
-        device->keep_memory_allocations_mapped());
+        // Allocate memory
+        m_memory = std::make_shared<cvk_memory_allocation>(
+            vkdev, params.size, params.memory_type_index,
+            params.memory_coherent, params.memory_host_visible,
+            device->keep_memory_allocations_mapped(),
+            device->vulkan_limits().nonCoherentAtomSize);
 
-    res = m_memory->allocate(device->uses_physical_addressing());
+        res = m_memory->allocate(device->uses_physical_addressing());
 
-    if (res != VK_SUCCESS) {
-        cvk_error_fn("Could not allocate memory!");
-        return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        if (res != VK_SUCCESS) {
+            cvk_error_fn("Could not allocate memory!");
+            return CL_MEM_OBJECT_ALLOCATION_FAILURE;
+        }
     }
 
     // Bind the image to memory
@@ -608,11 +811,11 @@ cl_int cvk_image::init_vulkan_texel_buffer() {
     return CL_SUCCESS;
 }
 
-cl_int cvk_image::init() {
+cl_int cvk_image::init(void* external_memory_handle) {
     if (is_backed_by_buffer_view()) {
         return init_vulkan_texel_buffer();
     } else {
-        return init_vulkan_image();
+        return init_vulkan_image(external_memory_handle);
     }
 }
 

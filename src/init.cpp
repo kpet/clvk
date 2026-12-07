@@ -288,6 +288,8 @@ void clvk_global_state::init_platform() {
     } else {
         cvk_info("Initialised %zu devices", num_devices);
     }
+
+    m_platform->build_extension_list();
 }
 
 void clvk_global_state::term_platform() { delete m_platform; }
