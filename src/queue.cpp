@@ -1756,9 +1756,47 @@ cl_int cvk_command_image_image_copy::build_batchable_inner(
     VkImageCopy region = {srcSubresource, srcOffset, dstSubresource, dstOffset,
                           extent};
 
+    VkMemoryBarrier preBarrier = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        nullptr,
+        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+    };
+
+    vkCmdPipelineBarrier(cmdbuf,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0,           // dependencyFlags
+                         1,           // memoryBarrierCount
+                         &preBarrier, // pMemoryBarriers
+                         0,           // bufferMemoryBarrierCount
+                         nullptr,     // pBufferMemoryBarriers
+                         0,           // imageMemoryBarrierCount
+                         nullptr);    // pImageMemoryBarriers
+
     vkCmdCopyImage(cmdbuf, m_src_image->vulkan_image(), VK_IMAGE_LAYOUT_GENERAL,
                    m_dst_image->vulkan_image(), VK_IMAGE_LAYOUT_GENERAL, 1,
                    &region);
+
+    VkMemoryBarrier postBarrier = {
+        VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+
+    vkCmdPipelineBarrier(cmdbuf, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT |
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0,            // dependencyFlags
+                         1,            // memoryBarrierCount
+                         &postBarrier, // pMemoryBarriers
+                         0,            // bufferMemoryBarrierCount
+                         nullptr,      // pBufferMemoryBarriers
+                         0,            // imageMemoryBarrierCount
+                         nullptr);     // pImageMemoryBarriers
 
     return CL_SUCCESS;
 }
