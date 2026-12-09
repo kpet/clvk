@@ -31,9 +31,7 @@ struct cvk_context_callback {
 
 struct cvk_command_queue;
 
-struct cvk_context : public _cl_context,
-                     refcounted,
-                     object_magic_header<object_magic::context> {
+struct cvk_context : public _cl_context, refcounted {
 
     cvk_context(cvk_device* device, const cl_context_properties* props,
                 void* user_data)
@@ -72,8 +70,7 @@ struct cvk_context : public _cl_context,
             switch (property) {
             case CL_CONTEXT_PLATFORM: {
                 cl_platform_id platform = (cl_platform_id)m_properties[i + 1];
-                if (platform == nullptr ||
-                    !icd_downcast(platform)->is_valid()) {
+                if (platform == nullptr || !platform->is_valid()) {
                     return CL_INVALID_PLATFORM;
                 }
             } break;
@@ -157,8 +154,7 @@ static inline cvk_context* icd_downcast(cl_context context) {
 
 using cvk_context_holder = refcounted_holder<cvk_context>;
 
-template <object_magic magic>
-struct api_object : public refcounted, object_magic_header<magic> {
+struct api_object : public refcounted {
 
     api_object(cvk_context* context) : m_context(context) {}
     cvk_context* context() const { return m_context; }

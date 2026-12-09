@@ -35,7 +35,7 @@ struct cvk_event_callback {
     void* data;
 };
 
-struct cvk_event : public _cl_event, api_object<object_magic::event> {
+struct cvk_event : public _cl_event, api_object {
 
     cvk_event(cvk_context* ctx, cvk_command_queue* queue)
         : api_object(ctx), m_command_type(0), m_queue(queue) {}

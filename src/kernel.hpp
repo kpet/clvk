@@ -29,7 +29,7 @@
 
 struct cvk_kernel_argument_values;
 
-struct cvk_kernel : public _cl_kernel, api_object<object_magic::kernel> {
+struct cvk_kernel : public _cl_kernel, api_object {
 
     cvk_kernel(cvk_program* program, const char* name)
         : api_object(program->context()), m_program(program),
@@ -311,9 +311,11 @@ struct cvk_kernel_argument_values {
                 set_pod_data(arg.offset, arg.size, &null);
                 m_kernel_resources[arg.pos] = nullptr;
             } else {
+                if (!mem->is_valid()) {
+                    return CL_INVALID_MEM_OBJECT;
+                }
                 auto mem_downcast = icd_downcast(mem);
-                if (!mem_downcast->is_valid() ||
-                    !mem_downcast->is_buffer_type()) {
+                if (!mem_downcast->is_buffer_type()) {
                     return CL_INVALID_MEM_OBJECT;
                 } else if (size != sizeof(cl_mem)) {
                     return CL_INVALID_ARG_SIZE;
@@ -347,23 +349,19 @@ struct cvk_kernel_argument_values {
             }
             if (arg.kind == kernel_argument_kind::sampler) {
                 auto apisampler = *reinterpret_cast<const cl_sampler*>(value);
-                if (apisampler == nullptr) {
+                if (apisampler == nullptr || !apisampler->is_valid()) {
                     return CL_INVALID_SAMPLER;
                 }
                 auto sampler = icd_downcast(apisampler);
-                if (!sampler->is_valid()) {
-                    return CL_INVALID_SAMPLER;
-                }
 
                 m_kernel_resources[arg.pos] = sampler;
             } else {
                 auto apimem = *reinterpret_cast<const cl_mem*>(value);
-                if (apimem == nullptr) {
+                if (apimem == nullptr || !apimem->is_valid()) {
                     return CL_INVALID_MEM_OBJECT;
                 }
                 auto mem = icd_downcast(apimem);
-                if (!mem->is_valid() ||
-                    ((arg.kind == kernel_argument_kind::sampled_image ||
+                if (((arg.kind == kernel_argument_kind::sampled_image ||
                       arg.kind == kernel_argument_kind::storage_image ||
                       arg.kind == kernel_argument_kind::storage_texel_buffer ||
                       arg.kind == kernel_argument_kind::uniform_texel_buffer) &&

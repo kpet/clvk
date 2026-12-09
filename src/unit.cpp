@@ -22,7 +22,7 @@ void CL_API_CALL clvk_override_device_max_compute_work_group_count(
     cl_device_id device, uint32_t x, uint32_t y, uint32_t z) {
 #ifdef CLVK_UNIT_TESTING_ENABLED
     cvk_debug_fn("x: %u, y: %u, z: %u\n", x, y, z);
-    assert(device != nullptr && icd_downcast(device)->is_valid());
+    assert(device != nullptr && device->is_valid());
     auto& vklimits = icd_downcast(device)->vulkan_limits_writable();
 
     vklimits.maxComputeWorkGroupCount[0] = x;
@@ -34,7 +34,7 @@ void CL_API_CALL clvk_override_device_max_compute_work_group_count(
 void CL_API_CALL clvk_restore_device_properties(cl_device_id device) {
 #ifdef CLVK_UNIT_TESTING_ENABLED
     cvk_debug_fn("device: %p\n", (void*)device);
-    assert(device != nullptr && icd_downcast(device)->is_valid());
+    assert(device != nullptr && device->is_valid());
 
     icd_downcast(device)->restore_device_properties();
 #endif

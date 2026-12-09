@@ -796,7 +796,7 @@ struct cvk_kernel;
 struct cvk_program;
 using cvk_program_holder = refcounted_holder<cvk_program>;
 
-struct cvk_program : public _cl_program, api_object<object_magic::program> {
+struct cvk_program : public _cl_program, api_object {
 
     cvk_program(cvk_context* ctx)
         : api_object(ctx), m_num_devices(1U),
