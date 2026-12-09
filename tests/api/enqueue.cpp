@@ -16,6 +16,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 TEST_F(WithCommandQueue, ManyInstancesInFlight) {
@@ -587,3 +590,101 @@ TEST_F(WithCommandQueue, VkEndCommandBufferError) {
     ASSERT_EQ(err, CL_OUT_OF_RESOURCES);
 }
 #endif
+
+namespace {
+
+struct context_destroy_state {
+    std::mutex lock;
+    std::condition_variable cv;
+    bool destroyed = false;
+};
+
+void CL_CALLBACK on_context_destroy(cl_context, void* user_data) {
+    std::unique_ptr<std::shared_ptr<context_destroy_state>> state_ptr(
+        static_cast<std::shared_ptr<context_destroy_state>*>(user_data));
+    auto& state = **state_ptr;
+    {
+        std::lock_guard<std::mutex> guard(state.lock);
+        state.destroyed = true;
+    }
+    state.cv.notify_all();
+}
+
+} // namespace
+
+TEST(Enqueue, FinishedQueueDoesNotLeakContext) {
+    cl_int err;
+    cl_context ctx =
+        clCreateContext(nullptr, 1, &gDevice, nullptr, nullptr, &err);
+    ASSERT_CL_SUCCESS(err);
+
+    auto state = std::make_shared<context_destroy_state>();
+    auto* cb_state = new std::shared_ptr<context_destroy_state>(state);
+    err = clSetContextDestructorCallback(ctx, on_context_destroy, cb_state);
+    if (err != CL_SUCCESS) {
+        delete cb_state;
+    }
+    ASSERT_CL_SUCCESS(err);
+
+    cl_command_queue queue = clCreateCommandQueue(ctx, gDevice, 0, &err);
+    ASSERT_CL_SUCCESS(err);
+    cl_mem buf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, 4, nullptr, &err);
+    ASSERT_CL_SUCCESS(err);
+    cl_uint val = 42;
+    ASSERT_CL_SUCCESS(clEnqueueWriteBuffer(queue, buf, CL_TRUE, 0, sizeof(val),
+                                           &val, 0, nullptr, nullptr));
+
+    ASSERT_CL_SUCCESS(clReleaseMemObject(buf));
+    ASSERT_CL_SUCCESS(clReleaseCommandQueue(queue));
+    ASSERT_CL_SUCCESS(clReleaseContext(ctx));
+
+    std::unique_lock<std::mutex> guard(state->lock);
+    ASSERT_TRUE(state->cv.wait_for(guard, std::chrono::seconds(2),
+                                   [&state]() { return state->destroyed; }));
+}
+
+TEST(Enqueue, EventRetainsAndReleasesQueueAndContext) {
+    cl_int err;
+    cl_context ctx =
+        clCreateContext(nullptr, 1, &gDevice, nullptr, nullptr, &err);
+    ASSERT_CL_SUCCESS(err);
+
+    auto state = std::make_shared<context_destroy_state>();
+    auto* cb_state = new std::shared_ptr<context_destroy_state>(state);
+    err = clSetContextDestructorCallback(ctx, on_context_destroy, cb_state);
+    if (err != CL_SUCCESS) {
+        delete cb_state;
+    }
+    ASSERT_CL_SUCCESS(err);
+
+    cl_command_queue queue = clCreateCommandQueue(ctx, gDevice, 0, &err);
+    ASSERT_CL_SUCCESS(err);
+    cl_mem buf = clCreateBuffer(ctx, CL_MEM_READ_WRITE, 4, nullptr, &err);
+    ASSERT_CL_SUCCESS(err);
+    cl_uint val = 42;
+    cl_event event = nullptr;
+    ASSERT_CL_SUCCESS(clEnqueueWriteBuffer(queue, buf, CL_TRUE, 0, sizeof(val),
+                                           &val, 0, nullptr, &event));
+    ASSERT_NE(event, nullptr);
+
+    ASSERT_CL_SUCCESS(clReleaseMemObject(buf));
+    ASSERT_CL_SUCCESS(clReleaseCommandQueue(queue));
+    ASSERT_CL_SUCCESS(clReleaseContext(ctx));
+
+    {
+        std::lock_guard<std::mutex> guard(state->lock);
+        ASSERT_FALSE(state->destroyed);
+    }
+
+    cl_command_queue event_queue = nullptr;
+    ASSERT_CL_SUCCESS(clGetEventInfo(event, CL_EVENT_COMMAND_QUEUE,
+                                     sizeof(event_queue), &event_queue,
+                                     nullptr));
+    ASSERT_EQ(event_queue, queue);
+
+    ASSERT_CL_SUCCESS(clReleaseEvent(event));
+
+    std::unique_lock<std::mutex> guard(state->lock);
+    ASSERT_TRUE(state->cv.wait_for(guard, std::chrono::seconds(2),
+                                   [&state]() { return state->destroyed; }));
+}

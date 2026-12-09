@@ -195,3 +195,51 @@ TEST_F(WithContext, DeviceAndHostTimerEquality) {
     GetDeviceAndHostTimer(gDevice, &dev, &host);
     ASSERT_EQ(dev, host);
 }
+
+TEST_F(WithContext, DISABLED_APPLE(EventOutlivesProfiledCommandQueue)) {
+#ifndef COMPILER_AVAILABLE
+    GTEST_SKIP();
+#endif
+    auto kernel = CreateKernel(program_source, "donothing");
+    cl_int dummy = 42;
+    SetKernelArg(kernel, 0, &dummy);
+
+    holder<cl_event> event;
+    cl_command_queue raw_queue = nullptr;
+    {
+        auto queue = CreateCommandQueue(gDevice, CL_QUEUE_PROFILING_ENABLE);
+        raw_queue = queue;
+
+        size_t gws = 1;
+        size_t lws = 1;
+        auto err = clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &gws, &lws,
+                                          0, nullptr, &event);
+        ASSERT_CL_SUCCESS(err);
+        Finish(queue);
+    }
+
+    cl_command_queue event_queue = nullptr;
+    ASSERT_CL_SUCCESS(clGetEventInfo(event, CL_EVENT_COMMAND_QUEUE,
+                                     sizeof(event_queue), &event_queue,
+                                     nullptr));
+    ASSERT_EQ(event_queue, raw_queue);
+
+    cl_ulong ts_queued = 0, ts_submit = 0, ts_start = 0, ts_end = 0;
+    ASSERT_CL_SUCCESS(
+        clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_QUEUED,
+                                sizeof(ts_queued), &ts_queued, nullptr));
+    ASSERT_CL_SUCCESS(
+        clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_SUBMIT,
+                                sizeof(ts_submit), &ts_submit, nullptr));
+    ASSERT_CL_SUCCESS(clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_START,
+                                              sizeof(ts_start), &ts_start,
+                                              nullptr));
+    ASSERT_CL_SUCCESS(clGetEventProfilingInfo(
+        event, CL_PROFILING_COMMAND_END, sizeof(ts_end), &ts_end, nullptr));
+    ASSERT_GE(ts_submit, ts_queued);
+    ASSERT_GE(ts_start, ts_submit);
+    ASSERT_GE(ts_end, ts_start);
+
+    cl_event ev = event;
+    ASSERT_CL_SUCCESS(clWaitForEvents(1, &ev));
+}

@@ -41,7 +41,8 @@ cvk_command_queue::cvk_command_queue(
       m_max_first_cmd_batch_size(device->get_max_first_cmd_batch_size()),
       m_max_cmd_group_size(device->get_max_cmd_group_size()),
       m_max_first_cmd_group_size(device->get_max_first_cmd_group_size()),
-      m_nb_batch_in_flight(0), m_nb_group_in_flight(0) {
+      m_nb_batch_in_flight(0), m_nb_group_in_flight(0),
+      m_has_failed_command(false) {
 
     m_groups.push_back(std::make_unique<cvk_command_group>());
 
@@ -77,6 +78,21 @@ cvk_command_queue::~cvk_command_queue() {
 }
 
 void cvk_command_queue::detach_from_context() { m_context.reset(nullptr); }
+
+void cvk_command_queue::command_completed(const cvk_command* cmd) {
+    const cvk_event* ev = cmd->event();
+    cvk_event_holder to_release;
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        if (ev->get_status() != CL_COMPLETE) {
+            m_has_failed_command.store(true);
+        }
+        if (m_finish_event == ev) {
+            to_release.reset(m_finish_event);
+            m_finish_event.reset(nullptr);
+        }
+    }
+}
 
 cl_int cvk_command_queue::satisfy_data_dependencies(cvk_command* cmd) {
     if (cmd->is_data_movement()) {
@@ -369,6 +385,8 @@ cl_int cvk_command_group::execute_cmds() {
             global_status = status;
         cvk_debug_fn("command returned %d", status);
 
+        cmd->queue()->command_completed(cmd);
+
         commands.pop_front();
 
         // Deleting batch with many commands can take a while. Trace it to be
@@ -539,17 +557,24 @@ cl_int cvk_command_queue::flush() {
 }
 
 cl_int cvk_command_queue::finish() {
-    std::unique_lock<std::mutex> lock(m_lock);
+    cvk_event_holder finish_event;
+    {
+        std::unique_lock<std::mutex> lock(m_lock);
 
-    auto status = flush_no_lock();
-    if (status != CL_SUCCESS) {
-        return status;
+        auto status = flush_no_lock();
+        if (status != CL_SUCCESS) {
+            return status;
+        }
+
+        finish_event.reset(m_finish_event);
+        if (finish_event != nullptr) {
+            _cl_event* evt_list = (_cl_event*)&*finish_event;
+            execute_cmds_required_by_no_lock(1, &evt_list, lock);
+        }
     }
 
-    if (m_finish_event != nullptr) {
-        _cl_event* evt_list = (_cl_event*)&*m_finish_event;
-        execute_cmds_required_by_no_lock(1, &evt_list, lock);
-        m_finish_event->wait();
+    if (finish_event != nullptr) {
+        finish_event->wait();
     }
 
     return CL_SUCCESS;

@@ -15,6 +15,11 @@
 #include "event.hpp"
 #include "queue.hpp"
 
+cvk_event::cvk_event(cvk_context* ctx, cvk_command_queue* queue)
+    : api_object(ctx), m_command_type(0), m_queue(queue) {}
+
+cvk_event::~cvk_event() = default;
+
 static const cl_profiling_info status_to_profiling_info[4] = {
     CL_PROFILING_COMMAND_END,
     CL_PROFILING_COMMAND_START,
