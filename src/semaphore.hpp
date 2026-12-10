@@ -23,8 +23,7 @@
 
 #include <vector>
 
-struct cvk_semaphore : public _cl_semaphore_khr,
-                       api_object<object_magic::semaphore> {
+struct cvk_semaphore : public _cl_semaphore_khr, api_object {
     cvk_semaphore(cvk_context* context, cl_semaphore_type_khr type,
                   std::vector<cl_device_id>&& devices,
                   std::vector<cl_semaphore_properties_khr>&& properties)

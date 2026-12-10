@@ -132,8 +132,7 @@ private:
     std::mutex m_lock;
 };
 
-struct cvk_command_queue : public _cl_command_queue,
-                           api_object<object_magic::command_queue> {
+struct cvk_command_queue : public _cl_command_queue, api_object {
 
     cvk_command_queue(cvk_context* ctx, cvk_device* dev,
                       cl_command_queue_properties props,

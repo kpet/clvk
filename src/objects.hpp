@@ -33,28 +33,6 @@
 #include "icd.hpp"
 #include "log.hpp"
 
-enum class object_magic : uint32_t
-{
-    platform = 0x11223344U,
-    device = 0x22334455U,
-    context = 0x33445566U,
-    command_queue = 0x44556677U,
-    event = 0x55667788U,
-    program = 0x66778899U,
-    kernel = 0x778899AAU,
-    memory_object = 0x8899AABBU,
-    sampler = 0x99AABBCCU,
-    semaphore = 0xAABBCCDDU,
-};
-
-template <object_magic magic> struct object_magic_header {
-    object_magic_header() : m_magic(magic) {}
-    bool is_valid() const { return m_magic == magic; }
-
-private:
-    object_magic m_magic;
-};
-
 struct refcounted {
 
     refcounted() : m_refcount(1) {}
