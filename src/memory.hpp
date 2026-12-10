@@ -126,7 +126,12 @@ struct cvk_mem_init_tracker {
         : m_state(cvk_mem_init_state::required), m_event(nullptr) {}
 
     cvk_mem_init_state state() const { return m_state; }
-    void set_state(cvk_mem_init_state state) { m_state = state; }
+    void set_state(cvk_mem_init_state state) {
+        m_state = state;
+        if (state == cvk_mem_init_state::completed) {
+            m_event.reset(nullptr);
+        }
+    }
     cvk_event* event() const { return m_event; }
     void set_event(cvk_event* event) {
         CVK_ASSERT(m_event == nullptr);

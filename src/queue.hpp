@@ -30,7 +30,6 @@ struct cvk_command;
 struct cvk_command_queue;
 struct cvk_command_batch;
 struct cvk_queue_controller;
-using cvk_command_queue_holder = refcounted_holder<cvk_command_queue>;
 
 struct cvk_command_group {
     std::deque<cvk_command*> commands;
@@ -241,6 +240,8 @@ struct cvk_command_queue : public _cl_command_queue,
                                             std::unique_lock<std::mutex>& lock);
 
     void detach_from_context();
+    void command_completed(const cvk_command* cmd);
+    bool has_failed_command() const { return m_has_failed_command.load(); }
 
     TRACE_TRACK_FCT(queue_track,
                     "clvk-queue_" + std::to_string((uintptr_t)this))
@@ -276,6 +277,7 @@ private:
 
     std::atomic<uint64_t> m_nb_batch_in_flight;
     std::atomic<uint64_t> m_nb_group_in_flight;
+    std::atomic<bool> m_has_failed_command;
 
     TRACE_CNT_VAR(batch_in_flight_counter);
     TRACE_CNT_VAR(group_in_flight_counter);
@@ -461,6 +463,9 @@ struct cvk_command {
             if (ev->wait() != CL_COMPLETE) {
                 status = CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST;
             }
+        }
+        if (m_queue->has_failed_command()) {
+            status = CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST;
         }
 
         // Then execute the action if no dependencies failed
@@ -1140,7 +1145,16 @@ struct cvk_command_image_init final : public cvk_command_batchable {
     bool is_data_movement() const override { return true; }
     CHECK_RETURN cl_int
     build_batchable_inner(cvk_command_buffer& cmdbuf) override final;
-    ~cvk_command_image_init() { m_image->discard_init_data(); }
+    ~cvk_command_image_init() {
+        m_image->discard_init_data();
+        if (m_event->completed()) {
+            auto& tracker = m_image->init_tracker();
+            std::lock_guard<std::mutex> lock(tracker.mutex());
+            if (tracker.event() == m_event) {
+                tracker.set_state(cvk_mem_init_state::completed);
+            }
+        }
+    }
 
 private:
     cvk_image_holder m_image;
