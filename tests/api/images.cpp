@@ -1068,6 +1068,81 @@ TEST_F(WithCommandQueue, CopyImageOverlap) {
     Finish();
 }
 
+TEST_F(WithCommandQueue, CopyImageBatchedBarrier) {
+    constexpr size_t width = 64;
+    constexpr size_t height = 64;
+    constexpr size_t num_pixels = width * height;
+
+    const cl_image_format format = {CL_RGBA, CL_UNSIGNED_INT32};
+    const cl_image_desc desc = {
+        CL_MEM_OBJECT_IMAGE2D, // image_type
+        width,                 // image_width
+        height,                // image_height
+        1,                     // image_depth
+        0,                     // image_array_size
+        0,                     // image_row_pitch
+        0,                     // image_slice_pitch
+        0,                     // num_mip_levels
+        0,                     // num_samples
+        nullptr,               // buffer
+    };
+
+    auto src_img = CreateImage(CL_MEM_READ_WRITE, &format, &desc, nullptr);
+    auto dst_img = CreateImage(CL_MEM_READ_WRITE, &format, &desc, nullptr);
+    auto dst_buf =
+        CreateBuffer(CL_MEM_WRITE_ONLY, num_pixels * sizeof(cl_uint4), nullptr);
+    auto sampler = CreateSampler(CL_FALSE, CL_ADDRESS_NONE, CL_FILTER_NEAREST);
+
+    const char* write_source = R"(
+kernel void write_img(write_only image2d_t img) {
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    uint idx = (uint)(y * get_image_width(img) + x);
+    write_imageui(img, (int2)(x, y), (uint4)(idx, idx + 1u, idx + 2u, idx + 3u));
+}
+)";
+    const char* read_source = R"(
+kernel void read_img(read_only image2d_t img, sampler_t sampler,
+                     global uint4* out) {
+    int x = get_global_id(0);
+    int y = get_global_id(1);
+    int idx = y * get_image_width(img) + x;
+    out[idx] = read_imageui(img, sampler, (int2)(x, y));
+}
+)";
+
+    auto write_kernel = CreateKernel(write_source, "write_img");
+    SetKernelArg(write_kernel, 0, src_img);
+
+    auto read_kernel = CreateKernel(read_source, "read_img");
+    SetKernelArg(read_kernel, 0, dst_img);
+    SetKernelArg(read_kernel, 1, sampler);
+    SetKernelArg(read_kernel, 2, dst_buf);
+
+    size_t gws[2] = {width, height};
+    size_t origin[3] = {0, 0, 0};
+    size_t region[3] = {width, height, 1};
+
+    // Enqueue shader write, image copy, and shader read without flushing so
+    // they can be batched into the same Vulkan command buffer.
+    EnqueueNDRangeKernel(write_kernel, 2, nullptr, gws, nullptr);
+    ASSERT_CL_SUCCESS(clEnqueueCopyImage(m_queue, src_img, dst_img, origin,
+                                         origin, region, 0, nullptr, nullptr));
+    EnqueueNDRangeKernel(read_kernel, 2, nullptr, gws, nullptr);
+
+    std::vector<cl_uint4> output(num_pixels);
+    EnqueueReadBuffer(dst_buf, CL_TRUE, 0, output.size() * sizeof(cl_uint4),
+                      output.data());
+
+    for (size_t i = 0; i < num_pixels; ++i) {
+        const cl_uint expected = static_cast<cl_uint>(i);
+        ASSERT_EQ(output[i].s[0], expected) << "at pixel " << i;
+        ASSERT_EQ(output[i].s[1], expected + 1u) << "at pixel " << i;
+        ASSERT_EQ(output[i].s[2], expected + 2u) << "at pixel " << i;
+        ASSERT_EQ(output[i].s[3], expected + 3u) << "at pixel " << i;
+    }
+}
+
 #ifdef CLVK_UNIT_TESTING_ENABLED
 
 TEST_F(WithCommandQueue, ImageInitAtCreation) {
