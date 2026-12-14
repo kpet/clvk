@@ -318,7 +318,22 @@ static bool queue_flags_contains_compute_not_graphics(VkQueueFlags flags) {
     return queue_flags_contains_compute(flags);
 }
 
-bool cvk_device::init_queues(uint32_t* num_queues, uint32_t* queue_family) {
+static bool queue_family_supports_priority(
+    const VkQueueFamilyGlobalPriorityPropertiesKHR& p,
+    VkQueueGlobalPriorityKHR priority) {
+    uint32_t count =
+        std::min<uint32_t>(p.priorityCount, VK_MAX_GLOBAL_PRIORITY_SIZE_KHR);
+    for (uint32_t i = 0; i < count; i++) {
+        if (p.priorities[i] == priority) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cvk_device::init_queues(VkInstance instance, uint32_t* num_queues,
+                             uint32_t* queue_family,
+                             VkQueueGlobalPriorityKHR* queue_global_priority) {
     // Get number of queue families
     uint32_t num_families;
     vkGetPhysicalDeviceQueueFamilyProperties(m_pdev, &num_families, nullptr);
@@ -333,6 +348,12 @@ bool cvk_device::init_queues(uint32_t* num_queues, uint32_t* queue_family) {
     vkGetPhysicalDeviceQueueFamilyProperties(m_pdev, &num_families,
                                              families.data());
 
+    for (uint32_t i = 0; i < num_families; i++) {
+        cvk_info("  queue family %u: %2u queues | %s", i,
+                 families[i].queueCount,
+                 vulkan_queue_flags_string(families[i].queueFlags).c_str());
+    }
+
     std::array<std::function<bool(VkQueueFlags)>, 2> queue_flags_tests = {
         queue_flags_contains_compute_not_graphics,
         queue_flags_contains_compute};
@@ -340,14 +361,74 @@ bool cvk_device::init_queues(uint32_t* num_queues, uint32_t* queue_family) {
     // Look for suitable queues
     bool found_queues = false;
     *num_queues = 0;
-    for (auto queue_flags_test : queue_flags_tests) {
+    *queue_global_priority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
+
+    if (m_features_queue_global_priority.globalPriorityQuery &&
+        num_families > 0) {
+        const uint32_t num_priorities = 4;
+        static const VkQueueGlobalPriorityKHR all_priorities[num_priorities] = {
+            VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+            VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
+            VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
+            VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR};
+        uint32_t cfg_prio =
+            std::min(config.queue_global_priority(), num_priorities - 1);
+        *queue_global_priority = all_priorities[cfg_prio];
+
+        auto get_qfp2 =
+            m_properties.apiVersion < VK_MAKE_VERSION(1, 1, 0)
+                ? GET_INSTANCE_PROC(
+                      instance, vkGetPhysicalDeviceQueueFamilyProperties2KHR)
+                : vkGetPhysicalDeviceQueueFamilyProperties2;
+        if (!get_qfp2) {
+            cvk_fatal("Failed to get pointer to "
+                      "vkGetPhysicalDeviceQueueFamilyProperties2KHR()");
+        }
+
+        std::vector<VkQueueFamilyProperties2> families2(num_families);
+        std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> prios(
+            num_families);
         for (uint32_t i = 0; i < num_families; i++) {
+            families2[i].sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+            prios[i].sType =
+                VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR;
+            families2[i].pNext = &prios[i];
+        }
+        get_qfp2(m_pdev, &num_families, families2.data());
 
-            cvk_info("  queue family %u: %2u queues | %s", i,
-                     families[i].queueCount,
-                     vulkan_queue_flags_string(families[i].queueFlags).c_str());
+        // Prefer the desired priority (compute-only, then universal). When
+        // using the default priority, fall back to LOW before higher
+        // priorities.
+        std::vector<VkQueueGlobalPriorityKHR> priorities_to_try;
+        if (config.queue_global_priority.set) {
+            priorities_to_try = {*queue_global_priority};
+        } else {
+            priorities_to_try = {
+                VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
+                VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+                VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
+                VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR,
+            };
+        }
 
-            if (!found_queues && queue_flags_test(families[i].queueFlags)) {
+        for (auto priority : priorities_to_try) {
+            for (auto queue_flags_test : queue_flags_tests) {
+                for (uint32_t i = 0; i < num_families && !found_queues; i++) {
+                    if (queue_flags_test(families[i].queueFlags) &&
+                        queue_family_supports_priority(prios[i], priority)) {
+                        *queue_family = i;
+                        *num_queues = families[i].queueCount;
+                        *queue_global_priority = priority;
+                        found_queues = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (auto queue_flags_test : queue_flags_tests) {
+        for (uint32_t i = 0; i < num_families && !found_queues; i++) {
+            if (queue_flags_test(families[i].queueFlags)) {
                 *queue_family = i;
                 *num_queues = families[i].queueCount;
                 found_queues = true;
@@ -1008,8 +1089,9 @@ void cvk_device::build_extension_ils_list() {
     }
 }
 
-bool cvk_device::create_vulkan_queues_and_device(uint32_t num_queues,
-                                                 uint32_t queue_family) {
+bool cvk_device::create_vulkan_queues_and_device(
+    uint32_t num_queues, uint32_t queue_family,
+    VkQueueGlobalPriorityKHR queue_global_priority) {
     cvk_info("Creating Vulkan device and queues");
     // Give all queues the same priority
     std::vector<float> queuePriorities(num_queues, 1.0f);
@@ -1018,23 +1100,13 @@ bool cvk_device::create_vulkan_queues_and_device(uint32_t num_queues,
     cvk_info_fn("queue global priority: %u",
                 m_features_queue_global_priority.globalPriorityQuery);
     if (m_features_queue_global_priority.globalPriorityQuery) {
-        const uint32_t num_priorities = 4;
-        static const VkQueueGlobalPriorityKHR priorities[num_priorities] = {
-            VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
-            VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
-            VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR,
-            VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR};
-        uint32_t queue_priority =
-            std::min(config.queue_global_priority(), num_priorities - 1);
-
         globalPriorityCreateInfo.sType =
             VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
         globalPriorityCreateInfo.pNext = nullptr;
-        globalPriorityCreateInfo.globalPriority = priorities[queue_priority];
+        globalPriorityCreateInfo.globalPriority = queue_global_priority;
         pNext = &globalPriorityCreateInfo;
 
-        cvk_info_fn("setting queue global priority to '%u': '%s' (%u)",
-                    queue_priority,
+        cvk_info_fn("setting queue global priority to '%s' (%u)",
                     queue_global_priority_to_string(
                         globalPriorityCreateInfo.globalPriority),
                     globalPriorityCreateInfo.globalPriority);
@@ -1337,11 +1409,6 @@ bool cvk_device::init(VkInstance instance) {
     cvk_info("  API Version: %s",
              vulkan_version_string(m_properties.apiVersion).c_str());
 
-    uint32_t num_queues, queue_family;
-    if (!init_queues(&num_queues, &queue_family)) {
-        return false;
-    }
-
     if (!init_extensions()) {
         return false;
     }
@@ -1356,6 +1423,13 @@ bool cvk_device::init(VkInstance instance) {
 
     init_features(instance);
 
+    uint32_t num_queues, queue_family;
+    VkQueueGlobalPriorityKHR queue_global_priority;
+    if (!init_queues(instance, &num_queues, &queue_family,
+                     &queue_global_priority)) {
+        return false;
+    }
+
     init_command_pointers(instance);
 
     init_spirv_environment();
@@ -1366,7 +1440,8 @@ bool cvk_device::init(VkInstance instance) {
         return false;
     }
 
-    if (!create_vulkan_queues_and_device(num_queues, queue_family)) {
+    if (!create_vulkan_queues_and_device(num_queues, queue_family,
+                                         queue_global_priority)) {
         return false;
     }
 
