@@ -858,7 +858,10 @@ private:
         return ret;
     }
 
-    CHECK_RETURN bool init_queues(uint32_t* num_queues, uint32_t* queue_family);
+    CHECK_RETURN bool
+    init_queues(VkInstance instance, uint32_t* num_queues,
+                uint32_t* queue_family,
+                VkQueueGlobalPriorityKHR* queue_global_priority);
     CHECK_RETURN bool init_extensions();
     void init_clvk_runtime_behaviors();
     void init_max_compute_units();
@@ -868,8 +871,9 @@ private:
     void init_command_pointers(VkInstance instance);
     void init_compiler_options();
     void build_extension_ils_list();
-    CHECK_RETURN bool create_vulkan_queues_and_device(uint32_t num_queues,
-                                                      uint32_t queue_family);
+    CHECK_RETURN bool create_vulkan_queues_and_device(
+        uint32_t num_queues, uint32_t queue_family,
+        VkQueueGlobalPriorityKHR queue_global_priority);
     CHECK_RETURN bool init_time_management(VkInstance instance);
     void init_spirv_environment();
     void log_limits_and_memory_information();
