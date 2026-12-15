@@ -493,6 +493,93 @@ TEST_F(WithCommandQueue, EnqueueTooManyCommands) {
     ASSERT_EQ(err, CL_OUT_OF_RESOURCES);
 }
 
+TEST_F(WithCommandQueue, EnqueueRebindUnchangedArgs) {
+    static const uint32_t MAX_INSTANCES = 4;
+    static const uint32_t NUM_REBINDS = 16;
+
+    static const char* program_source = R"(
+    kernel void test_rebind(global uint* out, read_only image2d_t img,
+                            sampler_t smp, uint add_val,
+                            local uint* scratch, uint unused_arg)
+    {
+        float4 px = read_imagef(img, smp, (float2)(0.5f, 0.5f));
+        scratch[0] = (uint)px.x + add_val + (uint)get_image_channel_order(img);
+        out[0] += scratch[0];
+    }
+    )";
+
+    auto cfg_max_instances = CLVK_CONFIG_SCOPED_OVERRIDE(
+        max_entry_points_instances, uint32_t, MAX_INSTANCES, true);
+    auto cfg_force_descriptor_set_allocation_failure =
+        CLVK_CONFIG_SCOPED_OVERRIDE(force_descriptor_set_allocation_failure,
+                                    bool, true, true);
+    auto cfg_early_flush_enabled =
+        CLVK_CONFIG_SCOPED_OVERRIDE(early_flush_enabled, bool, false, true);
+    auto cfg_retry = CLVK_CONFIG_SCOPED_OVERRIDE(enqueue_command_retry_sleep_us,
+                                                 uint32_t, UINT32_MAX, true);
+
+    auto kernel = CreateKernel(program_source, "test_rebind");
+
+    cl_uint init_out = 0;
+    auto buffer = CreateBuffer(CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                               sizeof(cl_uint), &init_out);
+
+    cl_image_format format = {CL_RGBA, CL_FLOAT};
+    cl_image_desc desc = {
+        CL_MEM_OBJECT_IMAGE2D, 1, 1, 1, 1, 0, 0, 0, 0, nullptr,
+    };
+    float pixel[4] = {2.0f, 0.0f, 0.0f, 0.0f};
+    auto image = CreateImage(CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, &format,
+                             &desc, pixel);
+    auto sampler =
+        CreateSampler(CL_FALSE, CL_ADDRESS_CLAMP_TO_EDGE, CL_FILTER_NEAREST);
+
+    size_t gws = 1;
+    size_t lws = 1;
+    cl_uint add_val = 5;
+    cl_uint unused_val = 7;
+
+    // Re-binding identical arguments before every enqueue should reuse
+    // m_argument_values and descriptor sets without hitting MAX_INSTANCES.
+    for (uint32_t i = 0; i < NUM_REBINDS; i++) {
+        SetKernelArg(kernel, 0, buffer);
+        SetKernelArg(kernel, 1, image);
+        SetKernelArg(kernel, 2, sampler);
+        SetKernelArg(kernel, 3, &add_val);
+        SetKernelArg(kernel, 4, sizeof(cl_uint), nullptr);
+        SetKernelArg(kernel, 5, &unused_val);
+        // Invalid calls must not clone or consume descriptor sets either.
+        EXPECT_EQ(clSetKernelArg(kernel, 3, 7, &add_val), CL_INVALID_ARG_SIZE);
+        EnqueueNDRangeKernel(kernel, 1, nullptr, &gws, &lws);
+    }
+
+    Finish();
+
+    cl_uint result = 0;
+    EnqueueReadBuffer(buffer, CL_TRUE, 0, sizeof(result), &result);
+    cl_uint expected = NUM_REBINDS * (2u + add_val + CL_RGBA);
+    EXPECT_EQ(result, expected);
+
+    // Changing an argument value must still clone m_argument_values so earlier
+    // enqueues preserve their values and distinct instances respect the limit.
+    for (uint32_t i = 1; i <= MAX_INSTANCES; i++) {
+        cl_uint val = 10 * i;
+        SetKernelArg(kernel, 3, &val);
+        EnqueueNDRangeKernel(kernel, 1, nullptr, &gws, &lws);
+        expected += 2u + val + CL_RGBA;
+    }
+    cl_uint overflow_val = 999;
+    SetKernelArg(kernel, 3, &overflow_val);
+    cl_int err = clEnqueueNDRangeKernel(m_queue, kernel, 1, nullptr, &gws, &lws,
+                                        0, nullptr, nullptr);
+    EXPECT_EQ(err, CL_OUT_OF_RESOURCES);
+
+    Finish();
+
+    EnqueueReadBuffer(buffer, CL_TRUE, 0, sizeof(result), &result);
+    EXPECT_EQ(result, expected);
+}
+
 TEST_F(WithCommandQueue, EnqueueTooManyCommandsWithRetry) {
 
     // Make sure that we will have to retry
@@ -587,3 +674,65 @@ TEST_F(WithCommandQueue, VkEndCommandBufferError) {
     ASSERT_EQ(err, CL_OUT_OF_RESOURCES);
 }
 #endif
+
+TEST_F(WithCommandQueue, SetKernelArgUnusedImageMetadataChange) {
+    static const char* program_source = R"(
+    kernel void test_unused_img_md(read_only image2d_t img, global uint* out)
+    {
+        uint idx = out[0];
+        out[1 + idx * 2] = get_image_channel_order(img);
+        out[2 + idx * 2] = get_image_channel_data_type(img);
+        out[0] = idx + 1;
+    }
+    )";
+
+    auto kernel = CreateKernel(program_source, "test_unused_img_md");
+
+    cl_uint init_out[7] = {0, 0, 0, 0, 0, 0, 0};
+    auto out_buf = CreateBuffer(CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                                sizeof(init_out), init_out);
+
+    cl_image_desc desc = {
+        CL_MEM_OBJECT_IMAGE2D, 1, 1, 1, 1, 0, 0, 0, 0, nullptr,
+    };
+    cl_image_format fmt1 = {CL_RGBA, CL_FLOAT};
+    cl_image_format fmt2 = {CL_R, CL_UNSIGNED_INT8};
+    auto img1 = CreateImage(CL_MEM_READ_ONLY, &fmt1, &desc);
+    auto img2 = CreateImage(CL_MEM_READ_ONLY, &fmt2, &desc);
+
+    size_t gws = 1;
+    size_t lws = 1;
+
+    // Gate the first enqueue on a user event so that m_argument_values stays
+    // enqueued during the subsequent SetKernelArg calls even if early flush
+    // triggers on devices with small command group limits.
+    auto user_event = CreateUserEvent();
+    cl_event wait_event = user_event;
+
+    // Enqueue with img1, re-bind identical img1, then switch only the unused
+    // image argument to img2 (different format) before releasing execution.
+    SetKernelArg(kernel, 0, img1);
+    SetKernelArg(kernel, 1, out_buf);
+    EnqueueNDRangeKernel(kernel, 1, nullptr, &gws, &lws, 1, &wait_event,
+                         nullptr);
+
+    SetKernelArg(kernel, 0, img1);
+    SetKernelArg(kernel, 1, out_buf);
+    EnqueueNDRangeKernel(kernel, 1, nullptr, &gws, &lws);
+
+    SetKernelArg(kernel, 0, img2);
+    EnqueueNDRangeKernel(kernel, 1, nullptr, &gws, &lws);
+
+    SetUserEventStatus(user_event, CL_COMPLETE);
+    Finish();
+
+    cl_uint out[7] = {};
+    EnqueueReadBuffer(out_buf, CL_TRUE, 0, sizeof(out), out);
+    EXPECT_EQ(out[0], 3u);
+    EXPECT_EQ(out[1], static_cast<cl_uint>(CL_RGBA));
+    EXPECT_EQ(out[2], static_cast<cl_uint>(CL_FLOAT));
+    EXPECT_EQ(out[3], static_cast<cl_uint>(CL_RGBA));
+    EXPECT_EQ(out[4], static_cast<cl_uint>(CL_FLOAT));
+    EXPECT_EQ(out[5], static_cast<cl_uint>(CL_R));
+    EXPECT_EQ(out[6], static_cast<cl_uint>(CL_UNSIGNED_INT8));
+}

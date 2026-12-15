@@ -301,6 +301,11 @@ struct cvk_kernel_argument_values {
         memcpy(&pod_data()[offset], value, size);
     }
 
+    bool pod_data_equals(uint32_t offset, size_t size,
+                         const void* value) const {
+        return memcmp(&pod_data()[offset], value, size) == 0;
+    }
+
     cl_int set_arg(const kernel_argument& arg, size_t size, const void* value) {
 
         if (arg.is_pod_pointer()) {
@@ -392,11 +397,19 @@ struct cvk_kernel_argument_values {
         return CL_SUCCESS;
     }
 
-    refcounted* get_arg_value(const kernel_argument& arg) {
+    refcounted* get_arg_value(const kernel_argument& arg) const {
         return m_kernel_resources[arg.pos];
     }
 
-    bool is_enqueued() const { return m_is_enqueued; }
+    enum class enqueued_arg_status
+    {
+        not_enqueued,
+        unchanged,
+        changed,
+    };
+
+    enqueued_arg_status check_enqueued_arg(const kernel_argument& arg,
+                                           size_t size, const void* value);
 
     const std::vector<uint8_t>& pod_data() const { return *m_pod_data; }
     std::vector<uint8_t>& pod_data() { return *m_pod_data; }
@@ -414,24 +427,28 @@ struct cvk_kernel_argument_values {
 
     // Take ownership of resources and retain them.
     void retain_resources() {
+        std::lock_guard<std::mutex> lock(m_lock);
         for (auto& resource : m_kernel_resources) {
             if (resource)
                 resource->retain();
         }
-        std::lock_guard<std::mutex> lock(m_lock);
         m_descriptor_sets_refcount++;
     }
 
     // Release all resources owned resources.
     void release_resources() {
-        for (auto& resource : m_kernel_resources) {
+        std::vector<refcounted*> resources;
+        {
+            std::lock_guard<std::mutex> lock(m_lock);
+            resources = m_kernel_resources;
+            if (--m_descriptor_sets_refcount == 0) {
+                m_is_enqueued = false;
+                m_entry_point->free_descriptor_sets(m_descriptor_sets);
+            }
+        }
+        for (auto& resource : resources) {
             if (resource)
                 resource->release();
-        }
-        std::lock_guard<std::mutex> lock(m_lock);
-        if (--m_descriptor_sets_refcount == 0) {
-            m_is_enqueued = false;
-            m_entry_point->free_descriptor_sets(m_descriptor_sets);
         }
     }
 
@@ -455,6 +472,9 @@ struct cvk_kernel_argument_values {
     }
 
 private:
+    bool arg_unchanged(const kernel_argument& arg, size_t size,
+                       const void* value) const;
+
     bool create_pod_buffer() {
         CVK_ASSERT(m_pod_data->size() == m_entry_point->pod_buffer_size());
 
