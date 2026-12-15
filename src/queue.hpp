@@ -1055,7 +1055,10 @@ struct cvk_command_map_image final : public cvk_command {
         : cvk_command(CL_COMMAND_MAP_IMAGE, q), m_image(img) {}
 
     const std::vector<cvk_mem*> memory_objects() const override {
-        return {m_image};
+        if (has_unresolved_dependencies()) {
+            return {m_image};
+        }
+        return {};
     }
 
 private:
