@@ -434,8 +434,13 @@ bool cvk_kernel_argument_values::setup_descriptor_sets() {
         case kernel_argument_kind::storage_image: {
             auto image = static_cast<cvk_image*>(get_arg_value(arg));
             bool sampled = arg.kind == kernel_argument_kind::sampled_image;
-            auto view = sampled ? image->vulkan_sampled_view()
-                                : image->vulkan_storage_view();
+            auto view = sampled ? image->get_or_create_vulkan_sampled_view()
+                                : image->get_or_create_vulkan_storage_view();
+            if (view == VK_NULL_HANDLE) {
+                cvk_error_fn("Could not set descriptor for image");
+                m_entry_point->free_descriptor_sets(m_descriptor_sets);
+                return false;
+            }
 
             cvk_debug_fn("image view %p @ set = %u, binding = %u", view,
                          arg.descriptorSet, arg.binding);

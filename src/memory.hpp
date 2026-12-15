@@ -584,6 +584,9 @@ struct cvk_image : public cvk_mem {
                   /* FIXME parent_offset */ 0, std::move(properties),
                   desc->image_type),
           m_desc(*desc), m_format(*format), m_image(VK_NULL_HANDLE),
+          m_vk_format(VK_FORMAT_UNDEFINED),
+          m_view_type(VK_IMAGE_VIEW_TYPE_MAX_ENUM),
+          m_array_layers(1), m_components_sampled{}, m_components_storage{},
           m_sampled_view(VK_NULL_HANDLE), m_storage_view(VK_NULL_HANDLE),
           m_buffer_view(VK_NULL_HANDLE) {
         // All images require asynchronous initialiation for the initial
@@ -598,14 +601,14 @@ struct cvk_image : public cvk_mem {
 
     ~cvk_image() {
         auto vkdev = m_context->device()->vulkan_device();
-        if (m_image != VK_NULL_HANDLE) {
-            vkDestroyImage(vkdev, m_image, nullptr);
-        }
         if (m_sampled_view != VK_NULL_HANDLE) {
             vkDestroyImageView(vkdev, m_sampled_view, nullptr);
         }
         if (m_storage_view != VK_NULL_HANDLE) {
             vkDestroyImageView(vkdev, m_storage_view, nullptr);
+        }
+        if (m_image != VK_NULL_HANDLE) {
+            vkDestroyImage(vkdev, m_image, nullptr);
         }
         if (m_buffer_view != VK_NULL_HANDLE) {
             vkDestroyBufferView(vkdev, m_buffer_view, nullptr);
@@ -646,13 +649,13 @@ struct cvk_image : public cvk_mem {
         CVK_ASSERT(!is_backed_by_buffer_view());
         return m_image;
     }
-    VkImageView vulkan_sampled_view() const {
+    VkImageView get_or_create_vulkan_sampled_view() {
         CVK_ASSERT(!is_backed_by_buffer_view());
-        return m_sampled_view;
+        return get_or_create_vulkan_view(m_sampled_view, m_components_sampled);
     }
-    VkImageView vulkan_storage_view() const {
+    VkImageView get_or_create_vulkan_storage_view() {
         CVK_ASSERT(!is_backed_by_buffer_view());
-        return m_storage_view;
+        return get_or_create_vulkan_view(m_storage_view, m_components_storage);
     }
     VkBufferView vulkan_buffer_view() const {
         CVK_ASSERT(is_backed_by_buffer_view());
@@ -829,6 +832,8 @@ struct cvk_image : public cvk_mem {
                               size_t* size_ret) const;
 
 private:
+    VkImageView get_or_create_vulkan_view(VkImageView& view,
+                                          const VkComponentMapping& components);
     cl_int init_vulkan_image();
     cl_int init_vulkan_texel_buffer();
     cl_int init();
@@ -882,8 +887,14 @@ private:
     const cl_image_desc m_desc;
     const cl_image_format m_format;
     VkImage m_image;
+    VkFormat m_vk_format;
+    VkImageViewType m_view_type;
+    uint32_t m_array_layers;
+    VkComponentMapping m_components_sampled;
+    VkComponentMapping m_components_storage;
     VkImageView m_sampled_view;
     VkImageView m_storage_view;
+    std::mutex m_views_lock;
     VkBufferView m_buffer_view;
     std::unordered_map<void*, std::list<cvk_image_mapping>> m_mappings;
     std::mutex m_mappings_lock;

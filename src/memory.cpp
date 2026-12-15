@@ -329,17 +329,16 @@ cvk_image* cvk_image::create(cvk_context* ctx, cl_mem_flags flags,
 cl_int cvk_image::init_vulkan_image() {
     // Translate image type and size
     VkImageType image_type;
-    VkImageViewType view_type;
     VkExtent3D extent;
 
     extent.width = m_desc.image_width;
     extent.height = m_desc.image_height;
     extent.depth = m_desc.image_depth;
 
-    uint32_t array_layers = 1;
+    m_array_layers = 1;
     if ((m_desc.image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY) ||
         (m_desc.image_type == CL_MEM_OBJECT_IMAGE2D_ARRAY)) {
-        array_layers = m_desc.image_array_size;
+        m_array_layers = m_desc.image_array_size;
     }
 
     uint32_t row_pitch = m_desc.image_row_pitch;
@@ -356,54 +355,54 @@ cl_int cvk_image::init_vulkan_image() {
     switch (m_desc.image_type) {
     case CL_MEM_OBJECT_IMAGE1D:
         image_type = VK_IMAGE_TYPE_1D;
-        view_type = VK_IMAGE_VIEW_TYPE_1D;
+        m_view_type = VK_IMAGE_VIEW_TYPE_1D;
         extent.height = 1;
         extent.depth = 1;
         host_ptr_size = row_pitch;
         break;
     case CL_MEM_OBJECT_IMAGE1D_ARRAY:
         image_type = VK_IMAGE_TYPE_1D;
-        view_type = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+        m_view_type = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
         extent.height = 1;
         extent.depth = 1;
-        host_ptr_size = row_pitch * array_layers;
+        host_ptr_size = row_pitch * m_array_layers;
         break;
     case CL_MEM_OBJECT_IMAGE2D:
         image_type = VK_IMAGE_TYPE_2D;
-        view_type = VK_IMAGE_VIEW_TYPE_2D;
+        m_view_type = VK_IMAGE_VIEW_TYPE_2D;
         extent.depth = 1;
         host_ptr_size = slice_pitch;
         break;
     case CL_MEM_OBJECT_IMAGE2D_ARRAY:
         image_type = VK_IMAGE_TYPE_2D;
-        view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        m_view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         extent.depth = 1;
-        host_ptr_size = slice_pitch * array_layers;
+        host_ptr_size = slice_pitch * m_array_layers;
         break;
     case CL_MEM_OBJECT_IMAGE3D:
         image_type = VK_IMAGE_TYPE_3D;
-        view_type = VK_IMAGE_VIEW_TYPE_3D;
+        m_view_type = VK_IMAGE_VIEW_TYPE_3D;
         host_ptr_size = slice_pitch * m_desc.image_depth;
         break;
     default:
         CVK_ASSERT(false);
         image_type = VK_IMAGE_TYPE_MAX_ENUM;
-        view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+        m_view_type = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
         break;
     }
 
     // Translate format
     image_format_support fmt;
-    VkComponentMapping components_sampled, components_storage;
 
     auto device = m_context->device();
 
     auto success = cl_image_format_to_vulkan_format(
-        m_format, m_desc.image_type, device, &fmt, &components_sampled,
-        &components_storage);
+        m_format, m_desc.image_type, device, &fmt, &m_components_sampled,
+        &m_components_storage);
     if (!success) {
         return CL_IMAGE_FORMAT_NOT_SUPPORTED;
     }
+    m_vk_format = fmt.vkfmt;
 
     // Create Image
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -416,7 +415,7 @@ cl_int cvk_image::init_vulkan_image() {
         fmt.vkfmt,                 // format
         extent,                    // extent
         1,                         // mipLevels
-        array_layers,              // arrayLayers
+        m_array_layers,            // arrayLayers
         VK_SAMPLE_COUNT_1_BIT,     // samples
         tiling,                    // tiling
         usage,                     // usage
@@ -485,42 +484,6 @@ cl_int cvk_image::init_vulkan_image() {
         return CL_MEM_OBJECT_ALLOCATION_FAILURE;
     }
 
-    // Create image view
-    VkImageSubresourceRange subresource = {
-        VK_IMAGE_ASPECT_COLOR_BIT, // aspectMask
-        0,                         // baseMipLevel
-        1,                         // levelCount
-        0,                         // baseArrayLayer
-        array_layers,              // layerCount
-    };
-
-    VkImageViewCreateInfo imageViewCreateInfo = {
-        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        nullptr,            // pNext
-        0,                  // flags
-        m_image,            // image
-        view_type,          // viewType;
-        fmt.vkfmt,          // format
-        components_sampled, // components
-        subresource,        // subresourceRange
-    };
-
-    res = vkCreateImageView(vkdev, &imageViewCreateInfo, nullptr,
-                            &m_sampled_view);
-
-    if (res != VK_SUCCESS) {
-        return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    }
-
-    imageViewCreateInfo.components = components_storage;
-
-    res = vkCreateImageView(vkdev, &imageViewCreateInfo, nullptr,
-                            &m_storage_view);
-
-    if (res != VK_SUCCESS) {
-        return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-    }
-
     if (has_any_flag(CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) {
         // Create a staging buffer to copy to the device later.
         cl_int ret;
@@ -559,6 +522,48 @@ cl_int cvk_image::init_vulkan_image() {
     }
 
     return CL_SUCCESS;
+}
+
+VkImageView
+cvk_image::get_or_create_vulkan_view(VkImageView& view,
+                                     const VkComponentMapping& components) {
+    std::lock_guard<std::mutex> lock(m_views_lock);
+    if (view != VK_NULL_HANDLE) {
+        return view;
+    }
+
+    CVK_ASSERT(m_image != VK_NULL_HANDLE);
+
+    VkImageSubresourceRange subresource = {
+        VK_IMAGE_ASPECT_COLOR_BIT, // aspectMask
+        0,                         // baseMipLevel
+        1,                         // levelCount
+        0,                         // baseArrayLayer
+        m_array_layers,            // layerCount
+    };
+
+    VkImageViewCreateInfo imageViewCreateInfo = {
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        nullptr,     // pNext
+        0,           // flags
+        m_image,     // image
+        m_view_type, // viewType
+        m_vk_format, // format
+        components,  // components
+        subresource, // subresourceRange
+    };
+
+    auto vkdev = m_context->device()->vulkan_device();
+    VkImageView v = VK_NULL_HANDLE;
+    auto res = vkCreateImageView(vkdev, &imageViewCreateInfo, nullptr, &v);
+    if (res != VK_SUCCESS) {
+        cvk_error_fn("Could not create image view: %s",
+                     vulkan_error_string(res));
+        return VK_NULL_HANDLE;
+    }
+
+    view = v;
+    return view;
 }
 
 cl_int cvk_image::init_vulkan_texel_buffer() {
