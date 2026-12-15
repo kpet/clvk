@@ -621,7 +621,7 @@ struct cvk_image : public cvk_mem {
         VkImageUsageFlags usage_flags =
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-        if (flags() & (CL_MEM_KERNEL_READ_AND_WRITE | CL_MEM_WRITE_ONLY)) {
+        if (flags() & CL_MEM_WRITE_ONLY) {
             usage_flags |= VK_IMAGE_USAGE_STORAGE_BIT;
         } else if (flags() & CL_MEM_READ_ONLY) {
             usage_flags |= VK_IMAGE_USAGE_SAMPLED_BIT;
