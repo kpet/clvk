@@ -220,20 +220,31 @@ void cvk_kernel::set_sampler_metadata(cl_uint index, const void* sampler) {
 cl_int cvk_kernel::set_arg(cl_uint index, size_t size, const void* value) {
     std::lock_guard<std::mutex> lock(m_lock);
 
-    // Clone argument values if they have been used in an enqueue
-    if (m_argument_values->is_enqueued()) {
-        m_argument_values =
-            cvk_kernel_argument_values::create(*m_argument_values);
-        if (m_argument_values == nullptr) {
-            return CL_OUT_OF_RESOURCES;
-        }
-    }
-
     auto const& arg = m_args[index];
 
-    cl_int ret = m_argument_values->set_arg(arg, size, value);
-    if (ret != CL_SUCCESS) {
-        return ret;
+    // Clone argument values if they have been used in an enqueue, unless the
+    // argument value is unchanged (evaluated under m_argument_values's lock so
+    // retained resources remain alive and pointer equality cannot match a
+    // freed and reallocated object).
+    auto status = m_argument_values->check_enqueued_arg(arg, size, value);
+    if (status == cvk_kernel_argument_values::enqueued_arg_status::unchanged) {
+        return CL_SUCCESS;
+    }
+    if (status == cvk_kernel_argument_values::enqueued_arg_status::changed) {
+        auto cloned = cvk_kernel_argument_values::create(*m_argument_values);
+        if (cloned == nullptr) {
+            return CL_OUT_OF_RESOURCES;
+        }
+        cl_int ret = cloned->set_arg(arg, size, value);
+        if (ret != CL_SUCCESS) {
+            return ret;
+        }
+        m_argument_values = std::move(cloned);
+    } else {
+        cl_int ret = m_argument_values->set_arg(arg, size, value);
+        if (ret != CL_SUCCESS) {
+            return ret;
+        }
     }
 
     // if the argument is an image, we need to set its metadata
@@ -254,6 +265,92 @@ cl_int cvk_kernel::set_arg(cl_uint index, size_t size, const void* value) {
 }
 
 bool cvk_kernel::args_valid() const { return m_argument_values->args_valid(); }
+
+cvk_kernel_argument_values::enqueued_arg_status
+cvk_kernel_argument_values::check_enqueued_arg(const kernel_argument& arg,
+                                               size_t size, const void* value) {
+    std::lock_guard<std::mutex> lock(m_lock);
+    if (!m_is_enqueued) {
+        return enqueued_arg_status::not_enqueued;
+    }
+    return arg_unchanged(arg, size, value) ? enqueued_arg_status::unchanged
+                                           : enqueued_arg_status::changed;
+}
+
+bool cvk_kernel_argument_values::arg_unchanged(const kernel_argument& arg,
+                                               size_t size,
+                                               const void* value) const {
+    if (!m_args_set[arg.pos]) {
+        return false;
+    }
+    if (arg.is_pod_pointer()) {
+        if (size != sizeof(cl_mem)) {
+            return false;
+        }
+        auto* res = get_arg_value(arg);
+        cl_mem existing =
+            res ? static_cast<cl_mem>(static_cast<cvk_mem*>(res)) : nullptr;
+        return *reinterpret_cast<const cl_mem*>(value) == existing;
+    }
+    if (arg.is_pod()) {
+        if (size != arg.size &&
+            !(arg.is_vec3() && (size == arg.size * 4 / 3))) {
+            return false;
+        }
+        return pod_data_equals(arg.offset, arg.size, value);
+    }
+    if (arg.kind == kernel_argument_kind::local) {
+        return value == nullptr && local_arg_size(arg.pos) == size;
+    }
+    if (!arg.is_unused()) {
+        if (size != sizeof(void*)) {
+            return false;
+        }
+        auto* res = get_arg_value(arg);
+        if (arg.kind == kernel_argument_kind::sampler) {
+            cl_sampler existing =
+                res ? static_cast<cl_sampler>(static_cast<cvk_sampler*>(res))
+                    : nullptr;
+            return existing != nullptr &&
+                   *reinterpret_cast<const cl_sampler*>(value) == existing;
+        }
+        cl_mem existing =
+            res ? static_cast<cl_mem>(static_cast<cvk_mem*>(res)) : nullptr;
+        return existing != nullptr &&
+               *reinterpret_cast<const cl_mem*>(value) == existing;
+    }
+    // Unused argument: unchanged unless image metadata is present and differs.
+    if (const auto* image_metadata = m_entry_point->image_metadata()) {
+        auto md = image_metadata->find(arg.pos);
+        if (md != image_metadata->end()) {
+            if (value == nullptr || size != sizeof(cl_mem)) {
+                return false;
+            }
+            auto apimem = *reinterpret_cast<const cl_mem*>(value);
+            if (apimem == nullptr) {
+                return false;
+            }
+            auto mem = icd_downcast(apimem);
+            if (!mem->is_valid() || !mem->is_image_type()) {
+                return false;
+            }
+            auto format = static_cast<cvk_image*>(mem)->format();
+            if (md->second.has_valid_order() &&
+                !pod_data_equals(md->second.order_offset,
+                                 sizeof(format.image_channel_order),
+                                 &format.image_channel_order)) {
+                return false;
+            }
+            if (md->second.has_valid_data_type() &&
+                !pod_data_equals(md->second.data_type_offset,
+                                 sizeof(format.image_channel_data_type),
+                                 &format.image_channel_data_type)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 bool cvk_kernel_argument_values::setup_descriptor_sets() {
     std::lock_guard<std::mutex> lock(m_lock);
