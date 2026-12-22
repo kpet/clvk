@@ -143,8 +143,18 @@ extern cl_platform_id gPlatform;
 
 #include "gtest/gtest.h"
 
-#define ASSERT_CL_SUCCESS(X) ASSERT_EQ(X, CL_SUCCESS) << cl_code_to_string(X)
-#define EXPECT_CL_SUCCESS(X) EXPECT_EQ(X, CL_SUCCESS) << cl_code_to_string(X)
+static inline ::testing::AssertionResult is_cl_success(const char* expr,
+                                                       cl_int err) {
+    if (err == CL_SUCCESS) {
+    return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure()
+           << "Expected " << expr << " == CL_SUCCESS, got "
+           << cl_code_to_string(err) << " (" << err << ")";
+}
+
+#define ASSERT_CL_SUCCESS(X) ASSERT_PRED_FORMAT1(is_cl_success, X)
+#define EXPECT_CL_SUCCESS(X) EXPECT_PRED_FORMAT1(is_cl_success, X)
 
 template <typename T> struct holder {
     holder(T obj = nullptr) : m_obj(obj) {}
@@ -193,6 +203,11 @@ template <> inline void holder<cl_event>::deleter() {
 
 template <> inline void holder<cl_command_queue>::deleter() {
     auto err = clReleaseCommandQueue(m_obj);
+    ASSERT_CL_SUCCESS(err);
+}
+
+template <> inline void holder<cl_context>::deleter() {
+    auto err = clReleaseContext(m_obj);
     ASSERT_CL_SUCCESS(err);
 }
 
@@ -503,6 +518,41 @@ protected:
         ASSERT_CL_SUCCESS(err);
     }
 
+    void WaitForEvents(cl_uint num_events, const cl_event* event_list) {
+        auto err = clWaitForEvents(num_events, event_list);
+        ASSERT_CL_SUCCESS(err);
+    }
+
+    void WaitForEvent(cl_event event) { WaitForEvents(1, &event); }
+
+    void GetEventProfilingInfo(cl_event event, cl_profiling_info param_name,
+                               size_t param_value_size, void* param_value,
+                               size_t* param_value_size_ret) {
+        cl_int err =
+            clGetEventProfilingInfo(event, param_name, param_value_size,
+                                    param_value, param_value_size_ret);
+        ASSERT_CL_SUCCESS(err);
+    }
+
+    void GetEventInfo(cl_event event, cl_event_info param_name,
+                      size_t param_value_size, void* param_value,
+                      size_t* param_value_size_ret) {
+        cl_int err = clGetEventInfo(event, param_name, param_value_size,
+                                    param_value, param_value_size_ret);
+        ASSERT_CL_SUCCESS(err);
+    }
+
+    template <typename T>
+    void GetEventInfo(cl_event event, cl_event_info param_name, T* out_val) {
+        GetEventInfo(event, param_name, sizeof(T), out_val, nullptr);
+    }
+
+    void GetEventProfilingInfo(cl_event event, cl_profiling_info param_name,
+                               cl_ulong* val_ret) {
+        GetEventProfilingInfo(event, param_name, sizeof(*val_ret), val_ret,
+                              nullptr);
+    }
+
     holder<cl_mem> CreateBuffer(cl_mem_flags flags, size_t size,
                                 void* host_ptr = nullptr) {
         cl_int err;
@@ -633,41 +683,6 @@ protected:
     void Flush() {
         cl_int err = clFlush(m_queue);
         ASSERT_CL_SUCCESS(err);
-    }
-
-    void WaitForEvents(cl_uint num_events, const cl_event* event_list) {
-        auto err = clWaitForEvents(num_events, event_list);
-        ASSERT_CL_SUCCESS(err);
-    }
-
-    void WaitForEvent(cl_event event) { WaitForEvents(1, &event); }
-
-    void GetEventProfilingInfo(cl_event event, cl_profiling_info param_name,
-                               size_t param_value_size, void* param_value,
-                               size_t* param_value_size_ret) {
-        cl_int err =
-            clGetEventProfilingInfo(event, param_name, param_value_size,
-                                    param_value, param_value_size_ret);
-        ASSERT_CL_SUCCESS(err);
-    }
-
-    void GetEventInfo(cl_event event, cl_event_info param_name,
-                      size_t param_value_size, void* param_value,
-                      size_t* param_value_size_ret) {
-        cl_int err = clGetEventInfo(event, param_name, param_value_size,
-                                    param_value, param_value_size_ret);
-        ASSERT_CL_SUCCESS(err);
-    }
-
-    template <typename T>
-    void GetEventInfo(cl_event event, cl_event_info param_name, T* out_val) {
-        GetEventInfo(event, param_name, sizeof(T), out_val, nullptr);
-    }
-
-    void GetEventProfilingInfo(cl_event event, cl_profiling_info param_name,
-                               cl_ulong* val_ret) {
-        GetEventProfilingInfo(event, param_name, sizeof(*val_ret), val_ret,
-                              nullptr);
     }
 
     void EnqueueNDRangeKernel(cl_kernel kernel, cl_uint work_dim,

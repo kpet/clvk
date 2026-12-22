@@ -26,6 +26,7 @@
 
 struct cvk_command;
 struct cvk_command_queue;
+using cvk_command_queue_holder = refcounted_holder<cvk_command_queue>;
 
 using cvk_event_callback_pointer_type = void(CL_CALLBACK*)(
     cl_event event, cl_int event_command_exec_status, void* user_data);
@@ -37,8 +38,9 @@ struct cvk_event_callback {
 
 struct cvk_event : public _cl_event, api_object<object_magic::event> {
 
-    cvk_event(cvk_context* ctx, cvk_command_queue* queue)
-        : api_object(ctx), m_command_type(0), m_queue(queue) {}
+    cvk_event(cvk_context* ctx, cvk_command_queue* queue);
+
+    ~cvk_event() override;
 
     virtual cl_int get_status() const = 0;
 
@@ -67,7 +69,7 @@ struct cvk_event : public _cl_event, api_object<object_magic::event> {
 
 protected:
     cl_command_type m_command_type;
-    cvk_command_queue* m_queue;
+    cvk_command_queue_holder m_queue;
 };
 
 struct cvk_event_command : public cvk_event {
@@ -99,8 +101,10 @@ struct cvk_event_command : public cvk_event {
                         "cvk_event::wait: event = %p, status = %d", this,
                         m_status);
         if ((m_status != CL_COMPLETE) && (m_status >= 0)) {
-            TRACE_BEGIN_EVENT(command_type(), "queue", (uintptr_t)m_queue,
-                              "command", (uintptr_t)m_cmd);
+            TRACE_BEGIN_EVENT(
+                command_type(), "queue",
+                (uintptr_t) static_cast<cvk_command_queue*>(m_queue), "command",
+                (uintptr_t)m_cmd);
             m_cv.wait(lock);
             TRACE_END();
         }

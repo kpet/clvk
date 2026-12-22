@@ -195,3 +195,34 @@ TEST_F(WithContext, DeviceAndHostTimerEquality) {
     GetDeviceAndHostTimer(gDevice, &dev, &host);
     ASSERT_EQ(dev, host);
 }
+
+TEST_F(WithContext, EventOutlivesProfiledCommandQueue) {
+    cl_uint val = 42;
+    auto buffer = CreateBuffer(CL_MEM_READ_WRITE, sizeof(val));
+
+    holder<cl_event> event;
+    cl_command_queue raw_queue = nullptr;
+    {
+        auto queue = CreateCommandQueue(gDevice, CL_QUEUE_PROFILING_ENABLE);
+        raw_queue = queue;
+
+        ASSERT_CL_SUCCESS(clEnqueueWriteBuffer(
+            queue, buffer, CL_TRUE, 0, sizeof(val), &val, 0, nullptr, &event));
+        Finish(queue);
+    }
+
+    cl_command_queue event_queue = nullptr;
+    GetEventInfo(event, CL_EVENT_COMMAND_QUEUE, &event_queue);
+    ASSERT_EQ(event_queue, raw_queue);
+
+    WaitForEvent(event);
+
+    cl_ulong ts_queued = 0, ts_submit = 0, ts_start = 0, ts_end = 0;
+    GetEventProfilingInfo(event, CL_PROFILING_COMMAND_QUEUED, &ts_queued);
+    GetEventProfilingInfo(event, CL_PROFILING_COMMAND_SUBMIT, &ts_submit);
+    GetEventProfilingInfo(event, CL_PROFILING_COMMAND_START, &ts_start);
+    GetEventProfilingInfo(event, CL_PROFILING_COMMAND_END, &ts_end);
+    ASSERT_GE(ts_submit, ts_queued);
+    ASSERT_GE(ts_start, ts_submit);
+    ASSERT_GE(ts_end, ts_start);
+}
