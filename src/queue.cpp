@@ -41,7 +41,8 @@ cvk_command_queue::cvk_command_queue(
       m_max_first_cmd_batch_size(device->get_max_first_cmd_batch_size()),
       m_max_cmd_group_size(device->get_max_cmd_group_size()),
       m_max_first_cmd_group_size(device->get_max_first_cmd_group_size()),
-      m_nb_batch_in_flight(0), m_nb_group_in_flight(0) {
+      m_nb_batch_in_flight(0), m_nb_group_in_flight(0),
+      m_has_failed_command(false) {
 
     m_groups.push_back(std::make_unique<cvk_command_group>());
 
@@ -77,6 +78,19 @@ cvk_command_queue::~cvk_command_queue() {
 }
 
 void cvk_command_queue::detach_from_context() { m_context.reset(nullptr); }
+
+void cvk_command_queue::command_completed(const cvk_command* cmd) {
+    const cvk_event* ev = cmd->event();
+    if (ev->get_status() != CL_COMPLETE) {
+        // Record failure before clearing m_finish_event so any enqueue that
+        // observes a cleared m_finish_event still sees m_has_failed_command.
+        m_has_failed_command.store(true, std::memory_order_release);
+    }
+    std::lock_guard<std::mutex> lock(m_finish_event_lock);
+    if (m_finish_event == ev) {
+        m_finish_event.reset(nullptr);
+    }
+}
 
 cl_int cvk_command_queue::satisfy_data_dependencies(cvk_command* cmd) {
     if (cmd->is_data_movement()) {
@@ -126,8 +140,15 @@ void cvk_command_queue::enqueue_command(cvk_command* cmd) {
     // respected.
     if (!m_groups.back()->commands.empty()) {
         cmd->add_dependency(m_groups.back()->commands.back()->event());
-    } else if (m_finish_event != nullptr) {
-        cmd->add_dependency(m_finish_event);
+    } else {
+        cvk_event_holder finish_event;
+        {
+            std::lock_guard<std::mutex> lock(m_finish_event_lock);
+            finish_event.reset(m_finish_event);
+        }
+        if (finish_event != nullptr) {
+            cmd->add_dependency(finish_event);
+        }
     }
     m_groups.back()->commands.push_back(cmd);
 }
@@ -369,6 +390,10 @@ cl_int cvk_command_group::execute_cmds() {
             global_status = status;
         cvk_debug_fn("command returned %d", status);
 
+        if (commands.size() == 1) {
+            cmd->queue()->command_completed(cmd);
+        }
+
         commands.pop_front();
 
         // Deleting batch with many commands can take a while. Trace it to be
@@ -523,7 +548,10 @@ cl_int cvk_command_queue::flush_no_lock() {
     }
 
     auto ev = group->commands.back()->event();
-    m_finish_event.reset(ev);
+    {
+        std::lock_guard<std::mutex> lock(m_finish_event_lock);
+        m_finish_event.reset(ev);
+    }
     cvk_debug_fn("set finish event to %p", ev);
 
     // Submit command group to executor
@@ -546,10 +574,16 @@ cl_int cvk_command_queue::finish() {
         return status;
     }
 
-    if (m_finish_event != nullptr) {
-        _cl_event* evt_list = (_cl_event*)&*m_finish_event;
+    cvk_event_holder finish_event;
+    {
+        std::lock_guard<std::mutex> finish_lock(m_finish_event_lock);
+        finish_event.reset(m_finish_event);
+    }
+    if (finish_event != nullptr) {
+        _cl_event* evt_list = (_cl_event*)&*finish_event;
         execute_cmds_required_by_no_lock(1, &evt_list, lock);
-        m_finish_event->wait();
+        lock.unlock();
+        finish_event->wait();
     }
 
     return CL_SUCCESS;
