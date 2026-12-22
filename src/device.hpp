@@ -277,6 +277,11 @@ struct cvk_device : public _cl_device_id,
         // For multiple allocations(total memory allocations), environment var
         // CLVK_PERCENTAGE_OF_AVAILABLE_MEMORY_REPORTED can be adjusted.
         auto maxAllocSz = m_maintenance3_properties.maxMemoryAllocationSize;
+        if (!uses_physical_addressing()) {
+            maxAllocSz = std::min(
+                maxAllocSz,
+                static_cast<uint64_t>(vulkan_limits().maxStorageBufferRange));
+        }
         if (config.max_mem_alloc_size_mb.set) {
             maxAllocSz =
                 std::min(maxAllocSz, (uint64_t)config.max_mem_alloc_size_mb() *
