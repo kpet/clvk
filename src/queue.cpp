@@ -969,9 +969,10 @@ cl_int cvk_command_kernel::dispatch_uniform_region(
                              vklimits.maxComputeWorkGroupCount[1],
                              vklimits.maxComputeWorkGroupCount[2]);
                 cvk_error_fn(
-                    "Splitting this region is required, but it is not possible "
-                    "because the support has been disabled (most probably by "
-                    "'-cl-uniform-work-group-size').");
+                    "Splitting this region is required, but it is not enabled "
+                    "for this program (OpenCL C 1.x default or "
+                    "'-cl-uniform-work-group-size'; consider "
+                    "CLVK_SPLIT_REGION_BY_DEFAULT=1).");
 
                 return CL_INVALID_WORK_GROUP_SIZE;
             }
@@ -1003,7 +1004,7 @@ cl_int cvk_command_kernel::build_and_dispatch_regions(
     cvk_command_buffer& command_buffer) {
 
     auto program = m_kernel->program();
-    if (!program->can_split_region()) {
+    if (!program->supports_non_uniform_work_group_size()) {
         for (uint32_t dim = 0; dim < m_dimensions; dim++) {
             if ((m_ndrange.gws[dim] % m_ndrange.lws[dim]) != 0) {
                 return CL_INVALID_WORK_GROUP_SIZE;

@@ -803,7 +803,9 @@ struct cvk_program : public _cl_program, api_object<object_magic::program> {
           m_binary_type(CL_PROGRAM_BINARY_TYPE_NONE), m_build_options(""),
           m_binary(std::make_unique<spir_binary>(
               m_context->device()->vulkan_spirv_env())),
-          m_uses_subgroups(false) {
+          m_uses_subgroups(false), m_can_split_region(false),
+          m_supports_non_uniform_work_group_size(false),
+          m_has_binary_header(false) {
         m_dev_status[m_context->device()] = CL_BUILD_NONE;
     }
 
@@ -958,11 +960,20 @@ struct cvk_program : public _cl_program, api_object<object_magic::program> {
     }
 
 private:
+    enum class binary_header_status
+    {
+        valid,
+        not_found,
+        invalid,
+    };
+
     bool read_llvm_bitcode(const unsigned char* src, size_t size);
 
     void write_binary_header(unsigned char* dst) const;
-    CHECK_RETURN cl_program_binary_type read_binary_header(
-        const unsigned char* src, size_t size, uint32_t& options_size);
+    CHECK_RETURN binary_header_status
+    read_binary_header(const unsigned char* src, size_t size,
+                       cl_program_binary_type& binary_type,
+                       uint32_t& options_size, uint32_t& flags) const;
 
 public:
     CHECK_RETURN bool read(const unsigned char* src, size_t size);
@@ -1077,26 +1088,11 @@ public:
         return m_binary->printf_buffer_info();
     }
 
-    bool options_allow_split_region(const std::string& options) const {
-        if (options.find("-uniform-workgroup-size") != std::string::npos ||
-            options.find("-cl-uniform-work-group-size") != std::string::npos) {
-            return false;
-        }
-        if (!m_il.empty()) {
-            return true;
-        }
-        if (options.find("-cl-arm-non-uniform-work-group-size") !=
-            std::string::npos) {
-            return true;
-        }
-        auto preserved = cvk_preserved_options::from_string(options);
-        return preserved.supports_non_uniform_workgroup();
+    bool supports_non_uniform_work_group_size() const {
+        return m_supports_non_uniform_work_group_size;
     }
 
-    bool can_split_region() const {
-        return options_allow_split_region(m_build_options.str() + " " +
-                                          config.clspv_options());
-    }
+    bool can_split_region() const { return m_can_split_region; }
 
     CHECK_RETURN cl_int parse_user_spec_constants();
 
@@ -1113,12 +1109,36 @@ public:
     }
 
 private:
+    static bool
+    options_force_uniform_work_group_size(const std::string& options) {
+        return options.find("-uniform-workgroup-size") != std::string::npos ||
+               options.find("-cl-uniform-work-group-size") != std::string::npos;
+    }
+
+    bool options_support_non_uniform_work_group_size(
+        const std::string& options) const {
+        if (options_force_uniform_work_group_size(options)) {
+            return false;
+        }
+        if (!m_il.empty()) {
+            return true;
+        }
+        if (options.find("-cl-arm-non-uniform-work-group-size") !=
+            std::string::npos) {
+            return true;
+        }
+        auto preserved = cvk_preserved_options::from_string(options);
+        return preserved.supports_non_uniform_workgroup();
+    }
+
     void do_build();
     void do_build_in_separate_thread() {
         cvk_set_current_thread_name_if_supported("clvk-build");
         do_build();
     };
-    std::string prepare_build_options(const cvk_device* device) const;
+    std::string
+    prepare_build_options(const cvk_device* device, bool& can_split_region,
+                          bool& supports_non_uniform_work_group_size) const;
     CHECK_RETURN cl_build_status do_build_inner(const cvk_device* device);
 
 #if COMPILER_AVAILABLE
@@ -1168,6 +1188,9 @@ private:
     std::unordered_map<uint32_t, user_spec_constant_data> m_user_spec_constants;
     std::unordered_set<cvk_kernel*> m_kernels;
     bool m_uses_subgroups;
+    bool m_can_split_region;
+    bool m_supports_non_uniform_work_group_size;
+    bool m_has_binary_header;
 };
 
 static inline cvk_program* icd_downcast(cl_program program) {

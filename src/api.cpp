@@ -2369,9 +2369,7 @@ cl_program CLVK_API_CALL clCreateProgramWithBinary(
         }
     }
 
-    cvk_program* prog = new cvk_program(icd_downcast(context));
-    TRACE_INSTANT("clCreateProgramWithBinary-program", "program",
-                  (uintptr_t)(cl_program)prog);
+    auto prog = std::make_unique<cvk_program>(icd_downcast(context));
 
     cl_int load_status = CL_SUCCESS;
     if (!prog->read(binaries[0], lengths[0])) {
@@ -2386,7 +2384,14 @@ cl_program CLVK_API_CALL clCreateProgramWithBinary(
         *errcode_ret = load_status;
     }
 
-    return prog;
+    if (load_status != CL_SUCCESS) {
+        return nullptr;
+    }
+
+    TRACE_INSTANT("clCreateProgramWithBinary-program", "program",
+                  (uintptr_t)(cl_program)prog.get());
+
+    return prog.release();
 }
 
 cl_program CLVK_API_CALL clCreateProgramWithBuiltInKernels(

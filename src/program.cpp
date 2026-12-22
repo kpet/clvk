@@ -811,7 +811,13 @@ bool validate_binary(spir_binary const& binary,
 
 const uint32_t clvk_binary_magic =
     0x6B766C63; // "clvk" in ASCII in little-endian
-const uint32_t clvk_binary_version = 2;
+const uint32_t clvk_binary_version = 3;
+
+enum clvk_binary_flags : uint32_t
+{
+    CLVK_BINARY_FLAG_CAN_SPLIT_REGION = 1u << 0,
+    CLVK_BINARY_FLAG_SUPPORTS_NON_UNIFORM_WORK_GROUP_SIZE = 1u << 1,
+};
 
 // CLVK Binary Format Layout:
 //
@@ -821,6 +827,7 @@ const uint32_t clvk_binary_version = 2;
 // | - version                        |
 // | - binary_type                    |
 // | - build_options_size             |
+// | - flags                          |
 // +----------------------------------+
 // | Build Options (variable size)    |
 // | - string of length               |
@@ -836,13 +843,14 @@ struct clvk_binary_header {
     uint32_t version;
     uint32_t binary_type;
     uint32_t build_options_size;
+    uint32_t flags;
 };
 #define COPY_WORD(dst, src)                                                    \
     do {                                                                       \
-        ((unsigned char*)dst)[0] = ((unsigned char*)(src))[0];                 \
-        ((unsigned char*)dst)[1] = ((unsigned char*)(src))[1];                 \
-        ((unsigned char*)dst)[2] = ((unsigned char*)(src))[2];                 \
-        ((unsigned char*)dst)[3] = ((unsigned char*)(src))[3];                 \
+        ((unsigned char*)(dst))[0] = ((const unsigned char*)(src))[0];         \
+        ((unsigned char*)(dst))[1] = ((const unsigned char*)(src))[1];         \
+        ((unsigned char*)(dst))[2] = ((const unsigned char*)(src))[2];         \
+        ((unsigned char*)(dst))[3] = ((const unsigned char*)(src))[3];         \
     } while (0)
 
 } // namespace
@@ -861,42 +869,70 @@ bool cvk_program::read_llvm_bitcode(const unsigned char* src, size_t size) {
 void cvk_program::write_binary_header(unsigned char* dst) const {
     struct clvk_binary_header* header = (struct clvk_binary_header*)dst;
     uint32_t options_size = m_build_options.preserved_options().size();
+    uint32_t flags = 0;
+    if (m_can_split_region) {
+        flags |= CLVK_BINARY_FLAG_CAN_SPLIT_REGION;
+    }
+    if (m_supports_non_uniform_work_group_size) {
+        flags |= CLVK_BINARY_FLAG_SUPPORTS_NON_UNIFORM_WORK_GROUP_SIZE;
+    }
     COPY_WORD(&header->magic, &clvk_binary_magic);
     COPY_WORD(&header->version, &clvk_binary_version);
     COPY_WORD(&header->binary_type, &m_binary_type);
     COPY_WORD(&header->build_options_size, &options_size);
+    COPY_WORD(&header->flags, &flags);
 }
 
-cl_program_binary_type cvk_program::read_binary_header(const unsigned char* src,
-                                                       size_t size,
-                                                       uint32_t& options_size) {
-    struct clvk_binary_header* header = (struct clvk_binary_header*)src;
-    if (size < sizeof(struct clvk_binary_header)) {
-        return CL_PROGRAM_BINARY_TYPE_NONE;
+cvk_program::binary_header_status
+cvk_program::read_binary_header(const unsigned char* src, size_t size,
+                                cl_program_binary_type& binary_type,
+                                uint32_t& options_size, uint32_t& flags) const {
+    if (size < sizeof(clvk_binary_magic)) {
+        return binary_header_status::not_found;
     }
-    uint32_t magic, version, binary_type;
-    COPY_WORD(&magic, &header->magic);
-    COPY_WORD(&version, &header->version);
-    COPY_WORD(&binary_type, &header->binary_type);
+    uint32_t magic;
+    COPY_WORD(&magic, src);
     if (magic != clvk_binary_magic) {
         cvk_info_fn("magic not found");
-        return CL_PROGRAM_BINARY_TYPE_NONE;
+        return binary_header_status::not_found;
     }
+    if (size < sizeof(struct clvk_binary_header)) {
+        cvk_warn_fn("truncated clvk binary header");
+        return binary_header_status::invalid;
+    }
+    const auto* header =
+        reinterpret_cast<const struct clvk_binary_header*>(src);
+    uint32_t version, raw_binary_type;
+    COPY_WORD(&version, &header->version);
     if (version != clvk_binary_version) {
-        cvk_warn_fn("wrong version");
-        return CL_PROGRAM_BINARY_TYPE_NONE;
+        cvk_warn_fn("wrong version (%u, expected %u)", version,
+                    clvk_binary_version);
+        return binary_header_status::invalid;
     }
+    COPY_WORD(&raw_binary_type, &header->binary_type);
+    binary_type = raw_binary_type;
     COPY_WORD(&options_size, &header->build_options_size);
-    return binary_type;
+    COPY_WORD(&flags, &header->flags);
+    return binary_header_status::valid;
 }
 
 bool cvk_program::read(const unsigned char* src, size_t size) {
     bool success = false;
+    cl_program_binary_type binary_type = CL_PROGRAM_BINARY_TYPE_NONE;
     uint32_t options_size = 0;
-    auto binary_type = read_binary_header(src, size, options_size);
+    uint32_t flags = 0;
+    m_can_split_region = false;
+    m_supports_non_uniform_work_group_size = false;
+    m_has_binary_header = false;
+    auto header_status =
+        read_binary_header(src, size, binary_type, options_size, flags);
+    if (header_status == binary_header_status::invalid) {
+        cvk_error_fn("invalid or unsupported clvk binary header");
+        return false;
+    }
     // if the binary does not have a clvk binary header, let's try to read
     // it first as a llvm ir buffer, then as a vulkan spirv buffer.
-    if (binary_type == CL_PROGRAM_BINARY_TYPE_NONE) {
+    if (header_status == binary_header_status::not_found) {
         cvk_info_fn("no clvk binary header found, looking for llvm bitcode");
         if (read_llvm_bitcode(src, size)) {
             m_binary_type = CL_PROGRAM_BINARY_TYPE_COMPILED_OBJECT;
@@ -936,10 +972,19 @@ bool cvk_program::read(const unsigned char* src, size_t size) {
         break;
     case CL_PROGRAM_BINARY_TYPE_EXECUTABLE:
         success = m_binary->read(src, size);
+        if (success) {
+            m_can_split_region =
+                (flags & CLVK_BINARY_FLAG_CAN_SPLIT_REGION) != 0;
+            m_supports_non_uniform_work_group_size =
+                m_can_split_region &&
+                (flags &
+                 CLVK_BINARY_FLAG_SUPPORTS_NON_UNIFORM_WORK_GROUP_SIZE) != 0;
+        }
         break;
     }
     if (success) {
         m_binary_type = binary_type;
+        m_has_binary_header = true;
     }
     return success;
 }
@@ -1000,7 +1045,9 @@ static std::string quote_options_for_shell(const std::string& options) {
     return quoted;
 }
 
-std::string cvk_program::prepare_build_options(const cvk_device* device) const {
+std::string cvk_program::prepare_build_options(
+    const cvk_device* device, bool& can_split_region,
+    bool& supports_non_uniform_work_group_size) const {
     // Strip off a few options we can't handle
     std::string options;
     if (m_build_options.size() > 0) {
@@ -1121,8 +1168,15 @@ std::string cvk_program::prepare_build_options(const cvk_device* device) const {
     options += " -enable-printf ";
     options += " -printf-buffer-size=" + std::to_string(buff_size) + " ";
 
-    if (options_allow_split_region(options)) {
-        options += "-cl-arm-non-uniform-work-group-size";
+    supports_non_uniform_work_group_size =
+        options_support_non_uniform_work_group_size(options);
+    can_split_region = supports_non_uniform_work_group_size ||
+                       (config.split_region_by_default() &&
+                        !options_force_uniform_work_group_size(options));
+    if (can_split_region &&
+        options.find("-cl-arm-non-uniform-work-group-size") ==
+            std::string::npos) {
+        options += " -cl-arm-non-uniform-work-group-size ";
     }
 
     return quote_options_for_shell(options);
@@ -1555,7 +1609,10 @@ cl_build_status cvk_program::do_build_inner(const cvk_device* device) {
     // Prepare build options
     bool create_library =
         m_build_options.find("create-library") != std::string::npos;
-    auto build_options = prepare_build_options(device);
+    bool can_split_region = false;
+    bool supports_non_uniform_work_group_size = false;
+    auto build_options = prepare_build_options(
+        device, can_split_region, supports_non_uniform_work_group_size);
 
     // Add options to specify input/output types
     if (m_source.empty() || m_operation == build_operation::link) {
@@ -1604,6 +1661,9 @@ cl_build_status cvk_program::do_build_inner(const cvk_device* device) {
         m_binary_type = CL_PROGRAM_BINARY_TYPE_LIBRARY;
     } else {
         m_binary_type = CL_PROGRAM_BINARY_TYPE_EXECUTABLE;
+        m_can_split_region = can_split_region;
+        m_supports_non_uniform_work_group_size =
+            supports_non_uniform_work_group_size;
     }
 
 #endif // #if !COMPILER_AVAILABLE
@@ -1717,6 +1777,9 @@ void cvk_program::do_build() {
     if (m_operation != build_operation::build_binary) {
         m_binary = std::make_unique<spir_binary>(device->vulkan_spirv_env());
         m_binary_type = CL_PROGRAM_BINARY_TYPE_NONE;
+        m_can_split_region = false;
+        m_supports_non_uniform_work_group_size = false;
+        m_has_binary_header = false;
     }
     if (!loaded_from_binary()) {
         m_ir.clear();
@@ -1748,6 +1811,19 @@ void cvk_program::do_build() {
         cvk_error("Could not load descriptor map for SPIR-V binary.");
         complete_operation(device, CL_BUILD_ERROR);
         return;
+    }
+
+    if (m_operation == build_operation::build_binary && !m_has_binary_header) {
+        std::string options = m_build_options.str() + " " +
+                              device->get_device_specific_compile_options();
+        bool has_region_offsets =
+            push_constant(pushconstant::region_offset) != nullptr ||
+            push_constant(pushconstant::region_group_offset) != nullptr;
+        m_can_split_region = has_region_offsets &&
+                             !options_force_uniform_work_group_size(options);
+        m_supports_non_uniform_work_group_size =
+            m_can_split_region &&
+            options_support_non_uniform_work_group_size(options);
     }
 
     if (!create_module_constant_data_buffer()) {

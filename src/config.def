@@ -50,6 +50,11 @@ PROPERTY(bool, non_uniform_decoration_broken, false)
 // Provide additional options to pass to clspv.
 PROPERTY(std::string, clspv_options, "")
 
+// Enable uniform region splitting by default unless uniform work-group size is
+// explicitly requested, without relaxing OpenCL C 1.x non-uniform work-group
+// validation.
+OPTION(bool, split_region_by_default, false)
+
 #if COMPILER_AVAILABLE
 #if !CLSPV_ONLINE_COMPILER
 
