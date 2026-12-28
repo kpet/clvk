@@ -1485,6 +1485,15 @@ bool cvk_device::supports_capability(spv::Capability capability) const {
     }
 }
 
+static uint32_t largest_divisor_up_to(uint32_t value, uint32_t limit) {
+    for (uint32_t divisor = std::min(value, limit); divisor > 1; divisor--) {
+        if (value % divisor == 0) {
+            return divisor;
+        }
+    }
+    return 1;
+}
+
 void cvk_device::select_work_group_size(
     cvk_kernel* kernel, const std::array<uint32_t, 3>& global_size,
     std::array<uint32_t, 3>& local_size) const {
@@ -1497,12 +1506,10 @@ void cvk_device::select_work_group_size(
     // Start at (1,1,1), which is always valid.
     local_size = {1, 1, 1};
 
-    // Cap the total work-group size to the Vulkan device's limit.
-    uint32_t max_size = m_properties.limits.maxComputeWorkGroupInvocations;
-
-    // Further cap the total size to 64, as this is expected to be a
-    // reasonable size on many devices.
-    max_size = std::min(max_size, UINT32_C(64));
+    // Cap the total work-group size to the kernel's limit on this device
+    // (and 64, as this is expected to be a reasonable size on many devices).
+    auto max_size = static_cast<uint32_t>(
+        std::min<size_t>(kernel->max_work_group_size(this), UINT32_C(64)));
 
     // TODO: We should also take into account the total number of
     // work-groups that would be launched, to ensure the device is fully
@@ -1514,16 +1521,14 @@ void cvk_device::select_work_group_size(
         changed = false;
 
         // Alternate between increasing the X and Y dimensions.
-        // TODO: Consider increasing the Z dimension as well?
         for (int i = 0; i < 2; i++) {
             // Double the dimension if we can.
-            // TODO: Allow non power-of-two sizes?
             // TODO: Allow non-uniform sizes if supported?
             std::array<uint32_t, 3> new_local_size = local_size;
             new_local_size[i] *= 2;
             if (global_size[i] % new_local_size[i] == 0 &&
                 new_local_size[i] <=
-                    m_properties.limits.maxComputeWorkGroupCount[i] &&
+                    m_properties.limits.maxComputeWorkGroupSize[i] &&
                 new_local_size[0] * new_local_size[1] * new_local_size[2] <=
                     max_size) {
                 local_size = new_local_size;
@@ -1531,6 +1536,19 @@ void cvk_device::select_work_group_size(
             }
         }
     } while (changed);
+
+    // Try remaining non-power-of-two divisors (and Z) so odd or Z-only global
+    // sizes with suitable factors avoid falling back to (1,1,1).
+    uint32_t total = local_size[0] * local_size[1] * local_size[2];
+    for (int i = 0; i < 3 && total < max_size; i++) {
+        uint32_t max_factor = std::min(
+            max_size / total,
+            m_properties.limits.maxComputeWorkGroupSize[i] / local_size[i]);
+        uint32_t factor =
+            largest_divisor_up_to(global_size[i] / local_size[i], max_factor);
+        local_size[i] *= factor;
+        total *= factor;
+    }
 }
 
 cl_int cvk_device::get_host_timer(cl_ulong* ts) const {
