@@ -1145,3 +1145,33 @@ struct cvk_command_image_init final : public cvk_command_batchable {
 private:
     cvk_image_holder m_image;
 };
+
+struct cvk_command_fill_image_on_device final : public cvk_command_batchable {
+    cvk_command_fill_image_on_device(cvk_command_queue* queue, cvk_image* image)
+        : cvk_command_batchable(CL_COMMAND_FILL_IMAGE, queue), m_image(image) {
+        CVK_ASSERT(!m_image->is_backed_by_buffer_view());
+    }
+
+    CHECK_RETURN cl_int init(const void* fill_color,
+                             const std::array<size_t, 3>& origin,
+                             const std::array<size_t, 3>& region);
+
+    CHECK_RETURN cl_int
+    build_batchable_inner(cvk_command_buffer& cmdbuf) override final;
+
+    const std::vector<cvk_mem*> memory_objects() const override {
+        return {m_image};
+    }
+
+private:
+    bool use_staging_buffer() const;
+    CHECK_RETURN cl_int init_staging_buffer(
+        const void* fill_color, const std::array<size_t, 3>& origin,
+        const std::array<size_t, 3>& region);
+    CHECK_RETURN cl_int init_kernel(const void* fill_color,
+                                    const std::array<size_t, 3>& origin,
+                                    const std::array<size_t, 3>& region);
+
+    cvk_image_holder m_image;
+    std::unique_ptr<cvk_command_batchable> m_cmd;
+};

@@ -15,6 +15,10 @@
 #define CL_USE_DEPRECATED_OPENCL_1_1_APIS
 
 #include <array>
+#include <chrono>
+#include <future>
+#include <memory>
+#include <type_traits>
 
 #include "testcl.hpp"
 #include "utils.hpp"
@@ -1112,6 +1116,208 @@ TEST_F(WithCommandQueue, ImageInitAtCreation) {
         }
     }
     EXPECT_TRUE(success);
+}
+
+TEST_F(WithCommandQueue, FillImageOnDevice) {
+    auto cfg =
+        CLVK_CONFIG_SCOPED_OVERRIDE(fill_image_on_device, bool, true, true);
+
+    using Vec3 = std::array<size_t, 3>;
+
+    auto test_partial_fill = [this](cl_mem_flags flags, cl_mem_object_type type,
+                                    const cl_image_format& format, size_t width,
+                                    size_t height, size_t depth,
+                                    size_t array_size, const Vec3& fill_origin,
+                                    const Vec3& fill_region, auto sentinel,
+                                    auto fill_color) {
+        using ElemT = typename decltype(sentinel)::value_type;
+        static_assert(std::tuple_size_v<decltype(sentinel)> == 4);
+        static_assert(std::tuple_size_v<decltype(fill_color)> == 4);
+
+        const size_t rows =
+            (type == CL_MEM_OBJECT_IMAGE1D_ARRAY) ? array_size : height;
+        const size_t slices =
+            (type == CL_MEM_OBJECT_IMAGE2D_ARRAY) ? array_size : depth;
+
+        cl_image_desc desc = {
+            type,       // image_type
+            width,      // image_width
+            height,     // image_height
+            depth,      // image_depth
+            array_size, // image_array_size
+            0,          // image_row_pitch
+            0,          // image_slice_pitch
+            0,          // num_mip_levels
+            0,          // num_samples
+            nullptr,    // buffer
+        };
+
+        auto image = CreateImage(flags, &format, &desc, nullptr);
+
+        const size_t num_texels = width * rows * slices;
+        std::vector<ElemT> init_data(num_texels * 4);
+        for (size_t i = 0; i < num_texels; ++i) {
+            for (size_t c = 0; c < 4; ++c) {
+                init_data[i * 4 + c] = sentinel[c];
+            }
+        }
+
+        const Vec3 full_origin = {0, 0, 0};
+        const Vec3 full_region = {width, rows, slices};
+        EnqueueWriteImage(image, CL_TRUE, full_origin.data(),
+                          full_region.data(), 0, 0, init_data.data());
+        EnqueueFillImage(image, fill_color.data(), fill_origin.data(),
+                         fill_region.data());
+
+        std::vector<ElemT> read_data(num_texels * 4);
+        EnqueueReadImage(image, CL_TRUE, full_origin.data(), full_region.data(),
+                         0, 0, read_data.data());
+
+        for (size_t z = 0; z < slices; ++z) {
+            for (size_t y = 0; y < rows; ++y) {
+                for (size_t x = 0; x < width; ++x) {
+                    const bool inside = x >= fill_origin[0] &&
+                                        x < fill_origin[0] + fill_region[0] &&
+                                        y >= fill_origin[1] &&
+                                        y < fill_origin[1] + fill_region[1] &&
+                                        z >= fill_origin[2] &&
+                                        z < fill_origin[2] + fill_region[2];
+                    const size_t base = ((z * rows + y) * width + x) * 4;
+                    for (size_t c = 0; c < 4; ++c) {
+                        const ElemT expected =
+                            inside ? static_cast<ElemT>(fill_color[c])
+                                   : sentinel[c];
+                        if constexpr (std::is_floating_point_v<ElemT>) {
+                            EXPECT_FLOAT_EQ(read_data[base + c], expected)
+                                << "at (" << x << ", " << y << ", " << z
+                                << ") channel " << c;
+                        } else {
+                            EXPECT_EQ(read_data[base + c], expected)
+                                << "at (" << x << ", " << y << ", " << z
+                                << ") channel " << c;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const cl_image_format rgba_u8 = {CL_RGBA, CL_UNSIGNED_INT8};
+    const cl_image_format rgba_s8 = {CL_RGBA, CL_SIGNED_INT8};
+    const cl_image_format rgba_f32 = {CL_RGBA, CL_FLOAT};
+
+    // 1D image with non-zero origin and partial region
+    test_partial_fill(CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE1D, rgba_u8, 8, 1,
+                      1, 1, {2, 0, 0}, {4, 1, 1},
+                      std::array<cl_uchar, 4>{0x01, 0x02, 0x03, 0x04},
+                      std::array<cl_uint, 4>{0x21, 0x22, 0x23, 0x24});
+
+    // 1D image array with non-zero layer offset and partial slice region
+    test_partial_fill(CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE1D_ARRAY, rgba_u8,
+                      8, 1, 1, 4, {1, 1, 0}, {4, 2, 1},
+                      std::array<cl_uchar, 4>{0x31, 0x32, 0x33, 0x34},
+                      std::array<cl_uint, 4>{0x41, 0x42, 0x43, 0x44});
+
+    // 2D CL_MEM_READ_WRITE partial region with non-zero origin and distinct
+    // channels
+    test_partial_fill(CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D, rgba_u8, 8, 8,
+                      1, 1, {2, 1, 0}, {4, 5, 1},
+                      std::array<cl_uchar, 4>{0xAA, 0xBB, 0xCC, 0xDD},
+                      std::array<cl_uint, 4>{0x11, 0x22, 0x33, 0x44});
+
+    // Second 2D uint fill with a different color and CL_MEM_WRITE_ONLY
+    test_partial_fill(CL_MEM_WRITE_ONLY, CL_MEM_OBJECT_IMAGE2D, rgba_u8, 8, 8,
+                      1, 1, {1, 2, 0}, {3, 4, 1},
+                      std::array<cl_uchar, 4>{0x10, 0x20, 0x30, 0x40},
+                      std::array<cl_uint, 4>{0x55, 0x66, 0x77, 0x88});
+
+    // 2D CL_MEM_READ_ONLY partial region (staging buffer copy path)
+    test_partial_fill(CL_MEM_READ_ONLY, CL_MEM_OBJECT_IMAGE2D, rgba_u8, 8, 8, 1,
+                      1, {1, 3, 0}, {5, 3, 1},
+                      std::array<cl_uchar, 4>{0xFE, 0xDC, 0xBA, 0x98},
+                      std::array<cl_uint, 4>{0xA1, 0xB2, 0xC3, 0xD4});
+
+    // 2D default flags (0 -> writable) with signed integer format
+    // (write_imagei)
+    test_partial_fill(0, CL_MEM_OBJECT_IMAGE2D, rgba_s8, 8, 8, 1, 1, {3, 2, 0},
+                      {3, 4, 1}, std::array<cl_char, 4>{1, -2, 3, -4},
+                      std::array<cl_int, 4>{-10, 20, -30, 40});
+
+    // 2D image array with non-zero layer offset and partial slice region
+    test_partial_fill(CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE2D_ARRAY, rgba_u8,
+                      8, 8, 1, 4, {1, 2, 1}, {4, 3, 2},
+                      std::array<cl_uchar, 4>{0x12, 0x34, 0x56, 0x78},
+                      std::array<cl_uint, 4>{0x91, 0x92, 0x93, 0x94});
+
+    // 3D image with float format (write_imagef), non-zero origin, and partial
+    // region
+    test_partial_fill(CL_MEM_READ_WRITE, CL_MEM_OBJECT_IMAGE3D, rgba_f32, 8, 8,
+                      4, 1, {2, 1, 1}, {3, 4, 2},
+                      std::array<cl_float, 4>{-1.0f, -2.0f, -3.0f, -4.0f},
+                      std::array<cl_float, 4>{1.25f, 2.5f, 3.75f, 4.0f});
+}
+
+static void CL_CALLBACK context_destructor_cb(cl_context, void* user_data) {
+    std::unique_ptr<std::promise<void>> done(
+        static_cast<std::promise<void>*>(user_data));
+    done->set_value();
+}
+
+TEST(Images, ImageInitAtCreationAndFillImageOnDeviceDestroyContext) {
+    auto cfg_init =
+        CLVK_CONFIG_SCOPED_OVERRIDE(init_image_at_creation, bool, true, true);
+    auto cfg_fill =
+        CLVK_CONFIG_SCOPED_OVERRIDE(fill_image_on_device, bool, true, true);
+
+    cl_int err;
+    cl_context ctx =
+        clCreateContext(nullptr, 1, &gDevice, nullptr, nullptr, &err);
+    ASSERT_CL_SUCCESS(err);
+
+    auto done = std::make_unique<std::promise<void>>();
+    auto destroyed = done->get_future();
+    err =
+        clSetContextDestructorCallback(ctx, context_destructor_cb, done.get());
+    ASSERT_CL_SUCCESS(err);
+    done.release();
+
+    {
+        holder<cl_command_queue> queue(
+            clCreateCommandQueue(ctx, gDevice, 0, &err));
+        ASSERT_CL_SUCCESS(err);
+
+        std::array<cl_uchar, 16 * 4> host_data{};
+        cl_image_format format = {CL_RGBA, CL_UNSIGNED_INT8};
+        cl_image_desc desc = {
+            CL_MEM_OBJECT_IMAGE1D, // image_type
+            16,                    // image_width
+            1,                     // image_height
+            1,                     // image_depth
+            0,                     // image_array_size
+            0,                     // image_row_pitch
+            0,                     // image_slice_pitch
+            0,                     // num_mip_levels
+            0,                     // num_samples
+            nullptr,               // buffer
+        };
+        holder<cl_mem> image(
+            clCreateImage(ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
+                          &format, &desc, host_data.data(), &err));
+        ASSERT_CL_SUCCESS(err);
+
+        const std::array<cl_uint, 4> fill_color = {1, 2, 3, 4};
+        const size_t origin[3] = {0, 0, 0};
+        const size_t region[3] = {16, 1, 1};
+        err = clEnqueueFillImage(queue, image, fill_color.data(), origin,
+                                 region, 0, nullptr, nullptr);
+        ASSERT_CL_SUCCESS(err);
+        ASSERT_CL_SUCCESS(clFinish(queue));
+    }
+
+    ASSERT_CL_SUCCESS(clReleaseContext(ctx));
+
+    EXPECT_EQ(destroyed.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
 }
 
 #endif
