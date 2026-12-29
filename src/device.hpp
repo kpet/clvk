@@ -36,6 +36,8 @@
 struct cvk_vulkan_extension_functions {
     PFN_vkGetCalibratedTimestampsEXT vkGetCalibratedTimestampsEXT;
     PFN_vkGetBufferDeviceAddressKHR vkGetBufferDeviceAddressKHR;
+    PFN_vkGetPhysicalDeviceFormatProperties2KHR
+        vkGetPhysicalDeviceFormatProperties2KHR;
 };
 
 #define MAKE_NAME_VERSION(major, minor, patch, name)                           \
@@ -558,6 +560,11 @@ struct cvk_device : public _cl_device_id,
 
     /// Returns true if the device supports the given SPIR-V capability.
     CHECK_RETURN bool supports_capability(spv::Capability capability) const;
+
+    /// Returns true if the device supports formatless storage image writes for
+    /// the given Vulkan image format with optimal tiling.
+    CHECK_RETURN bool
+    supports_storage_image_write_without_format(VkFormat format) const;
 
     /// Returns true if std430 layout is supported for uniform buffers.
     CHECK_RETURN bool supports_ubo_stdlayout() const {

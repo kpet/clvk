@@ -232,6 +232,12 @@ OPTION(std::string, perfetto_trace_dest, "clvk.perfetto-trace")
 // the application point of view.
 PROPERTY(bool, reuse_descriptor_set, false)
 
+// Batch clEnqueueFillImage for images not backed by a buffer. Use a compute
+// kernel for writable images when a compiler is available and the image format
+// supports formatless storage image writes. Otherwise, copy from a host-filled
+// staging buffer.
+OPTION(bool, fill_image_on_device, false)
+
 
 ////////////////////////////////////////////////////////////
 // LOGGING & VALIDATION ////////////////////////////////////

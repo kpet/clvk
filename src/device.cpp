@@ -405,6 +405,11 @@ bool cvk_device::init_extensions() {
         VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME,
     };
 
+    if (m_properties.apiVersion < VK_MAKE_VERSION(1, 3, 0)) {
+        desired_extensions.push_back(
+            VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME);
+    }
+
     if (m_properties.apiVersion < VK_MAKE_VERSION(1, 2, 0)) {
         desired_extensions.push_back(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
         desired_extensions.push_back(
@@ -598,6 +603,15 @@ void cvk_device::init_command_pointers(VkInstance instance) {
         m_vkfns.vkGetBufferDeviceAddressKHR =
             GET_INSTANCE_PROC(instance, vkGetBufferDeviceAddressKHR);
     }
+
+    // Format properties 2
+    if (m_properties.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
+        m_vkfns.vkGetPhysicalDeviceFormatProperties2KHR =
+            GET_INSTANCE_PROC(instance, vkGetPhysicalDeviceFormatProperties2);
+    } else {
+        m_vkfns.vkGetPhysicalDeviceFormatProperties2KHR = GET_INSTANCE_PROC(
+            instance, vkGetPhysicalDeviceFormatProperties2KHR);
+    }
 }
 
 void cvk_device::init_compiler_options() {
@@ -768,6 +782,7 @@ void cvk_device::build_extension_ils_list() {
         MAKE_NAME_VERSION(1, 0, 0, "cl_khr_3d_image_writes"),
         // MAKE_NAME_VERSION(0, 9, 0, "cl_khr_semaphore"),
         MAKE_NAME_VERSION(1, 0, 0, "cl_khr_spirv_linkonce_odr"),
+        MAKE_NAME_VERSION(1, 0, 0, "cl_khr_command_buffer"),
     };
 
     if (m_properties.apiVersion >= VK_MAKE_VERSION(1, 1, 0)) {
@@ -1481,6 +1496,55 @@ bool cvk_device::supports_capability(spv::Capability capability) const {
     // Capabilities that have not yet been mapped to Vulkan features:
     default:
         cvk_warn_fn("Capability %d not yet mapped to a feature.", capability);
+        return false;
+    }
+}
+
+bool cvk_device::supports_storage_image_write_without_format(
+    VkFormat format) const {
+    if (!supports_capability(spv::CapabilityStorageImageWriteWithoutFormat)) {
+        return false;
+    }
+
+    if ((m_properties.apiVersion >= VK_MAKE_VERSION(1, 3, 0) ||
+         is_vulkan_extension_enabled(
+             VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME)) &&
+        m_vkfns.vkGetPhysicalDeviceFormatProperties2KHR != nullptr) {
+        VkFormatProperties3 format_properties3{};
+        format_properties3.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3;
+        VkFormatProperties2 format_properties2{};
+        format_properties2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        format_properties2.pNext = &format_properties3;
+        m_vkfns.vkGetPhysicalDeviceFormatProperties2KHR(m_pdev, format,
+                                                        &format_properties2);
+        return (format_properties3.optimalTilingFeatures &
+                VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT) != 0;
+    }
+
+    // Without Vulkan 1.3 or VK_KHR_format_feature_flags2, only Vulkan's
+    // mandatory storage image formats (excluding formats gated on
+    // shaderStorageImageExtendedFormats, which clvk does not enable) are
+    // guaranteed to support formatless storage image writes when
+    // shaderStorageImageWriteWithoutFormat is enabled.
+    switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SNORM:
+    case VK_FORMAT_R8G8B8A8_UINT:
+    case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_R16G16B16A16_UINT:
+    case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R32_UINT:
+    case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R32G32_UINT:
+    case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R32G32_SFLOAT:
+    case VK_FORMAT_R32G32B32A32_UINT:
+    case VK_FORMAT_R32G32B32A32_SINT:
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
+        return true;
+    default:
         return false;
     }
 }
