@@ -847,6 +847,10 @@ struct cvk_device : public _cl_device_id,
         return m_clvk_properties->reuse_descriptor_set();
     }
 
+    uint32_t max_cached_command_buffers() const {
+        return m_clvk_properties->max_cached_command_buffers();
+    }
+
     TRACE_TRACK_FCT(device_track,
                     "clvk-device_" + std::to_string((uintptr_t)this))
 
