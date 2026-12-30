@@ -232,6 +232,11 @@ OPTION(std::string, perfetto_trace_dest, "clvk.perfetto-trace")
 // the application point of view.
 PROPERTY(bool, reuse_descriptor_set, false)
 
+// Specify the maximum number of primary Vulkan command buffers to cache per
+// command pool for reuse. When non-zero, command pools are created with
+// `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`.
+PROPERTY(uint32_t, max_cached_command_buffers, 0u) // 0 meaning do not cache
+
 
 ////////////////////////////////////////////////////////////
 // LOGGING & VALIDATION ////////////////////////////////////

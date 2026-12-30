@@ -555,13 +555,21 @@ cl_int cvk_command_queue::finish() {
     return CL_SUCCESS;
 }
 
-VkResult cvk_command_pool::allocate_command_buffer(VkCommandBuffer* cmdbuf) {
+VkResult cvk_command_pool::allocate_command_buffer(VkCommandBuffer* cmdbuf,
+                                                   VkCommandBufferLevel level) {
 
     std::lock_guard<std::mutex> lock(m_lock);
 
+    if (level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+        !m_free_primary_cmdbufs.empty()) {
+        *cmdbuf = m_free_primary_cmdbufs.back();
+        m_free_primary_cmdbufs.pop_back();
+        return VK_SUCCESS;
+    }
+
     VkCommandBufferAllocateInfo commandBufferAllocateInfo = {
         VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, 0, m_command_pool,
-        VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        level,
         1 // commandBufferCount
     };
 
@@ -569,19 +577,27 @@ VkResult cvk_command_pool::allocate_command_buffer(VkCommandBuffer* cmdbuf) {
                                     &commandBufferAllocateInfo, cmdbuf);
 }
 
-void cvk_command_pool::free_command_buffer(VkCommandBuffer buf) {
+void cvk_command_pool::free_command_buffer(VkCommandBuffer buf,
+                                           VkCommandBufferLevel level,
+                                           bool reusable) {
     std::lock_guard<std::mutex> lock(m_lock);
+    if (reusable && level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+        m_free_primary_cmdbufs.size() < m_max_cached_command_buffers) {
+        m_free_primary_cmdbufs.push_back(buf);
+        return;
+    }
     vkFreeCommandBuffers(m_device->vulkan_device(), m_command_pool, 1, &buf);
 }
 
 bool cvk_command_buffer::begin() {
+    m_reusable = false;
 #ifdef CLVK_UNIT_TESTING_ENABLED
     if (config.force_cvk_command_buffer_begin_error()) {
         return false;
     }
 #endif
 
-    if (!m_queue->allocate_command_buffer(&m_command_buffer)) {
+    if (!m_queue->allocate_command_buffer(&m_command_buffer, m_level)) {
         return false;
     }
 
@@ -603,6 +619,7 @@ bool cvk_command_buffer::begin() {
 
 bool cvk_command_buffer::submit_and_wait() {
     auto& queue = m_queue->vulkan_queue();
+    m_reusable = false;
 
     VkResult res = queue.submit(m_command_buffer);
 
@@ -616,6 +633,7 @@ bool cvk_command_buffer::submit_and_wait() {
         return false;
     }
 
+    m_reusable = true;
     return true;
 }
 
