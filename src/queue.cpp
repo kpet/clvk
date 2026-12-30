@@ -133,8 +133,9 @@ void cvk_command_queue::enqueue_command(cvk_command* cmd) {
 }
 
 cl_int cvk_command_queue::enqueue_command_with_retry(cvk_command* cmd,
-                                                     _cl_event** event) {
-    cl_int err = enqueue_command(cmd, event);
+                                                     _cl_event** event,
+                                                     bool allow_early_flush) {
+    cl_int err = enqueue_command(cmd, event, allow_early_flush);
     if (config.enqueue_command_retry_sleep_us == UINT32_MAX ||
         err != CL_OUT_OF_RESOURCES) {
         if (err != CL_SUCCESS) {
@@ -164,7 +165,7 @@ cl_int cvk_command_queue::enqueue_command_with_retry(cvk_command* cmd,
         std::this_thread::sleep_for(
             std::chrono::microseconds(config.enqueue_command_retry_sleep_us));
         TRACE_END();
-        err = enqueue_command(cmd, event);
+        err = enqueue_command(cmd, event, allow_early_flush);
     } while (err == CL_OUT_OF_RESOURCES && m_nb_group_in_flight != 0);
     if (err != CL_SUCCESS) {
         delete cmd;
@@ -172,7 +173,8 @@ cl_int cvk_command_queue::enqueue_command_with_retry(cvk_command* cmd,
     return err;
 }
 
-cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
+cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event,
+                                          bool allow_early_flush) {
 
     cl_int err;
 
@@ -242,7 +244,16 @@ cl_int cvk_command_queue::enqueue_command(cvk_command* cmd, _cl_event** event) {
     }
 #endif
 
-    auto group_size = m_groups.back()->commands.size();
+    if (!allow_early_flush) {
+        return CL_SUCCESS;
+    }
+
+    size_t group_size = 0;
+    for (auto* c : m_groups.back()->commands) {
+        if (c->should_early_flush()) {
+            group_size++;
+        }
+    }
     if (group_size >= m_max_cmd_group_size ||
         (m_nb_group_in_flight == 0 &&
          group_size >= m_max_first_cmd_group_size)) {
@@ -265,7 +276,7 @@ cl_int cvk_command_queue::enqueue_command_with_deps(
     cmd->set_dependencies(num_dep_events, dep_events);
 
     _cl_event* evt;
-    cl_int err = enqueue_command_with_retry(cmd, &evt);
+    cl_int err = enqueue_command_with_retry(cmd, &evt, !blocking);
     if (err != CL_SUCCESS) {
         return err;
     }

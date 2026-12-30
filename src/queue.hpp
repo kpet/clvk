@@ -248,9 +248,10 @@ struct cvk_command_queue : public _cl_command_queue,
 private:
     CHECK_RETURN cl_int satisfy_data_dependencies(cvk_command* cmd);
     void enqueue_command(cvk_command* cmd);
-    CHECK_RETURN cl_int enqueue_command_with_retry(cvk_command*,
-                                                   _cl_event** event);
-    CHECK_RETURN cl_int enqueue_command(cvk_command* cmd, _cl_event** event);
+    CHECK_RETURN cl_int enqueue_command_with_retry(
+        cvk_command*, _cl_event** event, bool allow_early_flush = true);
+    CHECK_RETURN cl_int enqueue_command(cvk_command* cmd, _cl_event** event,
+                                        bool allow_early_flush = true);
     CHECK_RETURN cl_int end_current_command_batch(bool from_flush = false);
     void executor();
 
@@ -444,6 +445,8 @@ struct cvk_command {
     virtual bool can_be_batched() const { return false; }
 
     virtual bool is_built_before_enqueue() const { return true; }
+
+    virtual bool should_early_flush() const { return true; }
 
     // Data movement commands are only created as part of the centralised
     // memory object asynchronous data consistency management code when
@@ -968,6 +971,10 @@ struct cvk_command_map_buffer final : public cvk_command_buffer_base_region {
     }
     CHECK_RETURN cl_int build(void** map_ptr);
 
+    bool should_early_flush() const override final {
+        return m_buffer->has_flags(CL_MEM_USE_HOST_PTR);
+    }
+
     const std::vector<cvk_mem*> memory_objects() const override {
         return {m_buffer};
     }
@@ -988,6 +995,10 @@ struct cvk_command_unmap_buffer final : public cvk_command_buffer_base {
         : cvk_command_buffer_base(queue, CL_COMMAND_UNMAP_MEM_OBJECT, buffer),
           m_mapped_ptr(map_ptr) {}
 
+    bool should_early_flush() const override final {
+        return m_buffer->has_flags(CL_MEM_USE_HOST_PTR);
+    }
+
     const std::vector<cvk_mem*> memory_objects() const override {
         return {m_buffer};
     }
@@ -1001,6 +1012,8 @@ private:
 struct cvk_command_dep : public cvk_command {
     cvk_command_dep(cvk_command_queue* q, cl_command_type type)
         : cvk_command(type, q) {}
+
+    bool should_early_flush() const override final { return false; }
 
     const std::vector<cvk_mem*> memory_objects() const override { return {}; }
 
@@ -1054,6 +1067,8 @@ struct cvk_command_map_image final : public cvk_command {
     cvk_command_map_image(cvk_command_queue* q, cvk_image* img)
         : cvk_command(CL_COMMAND_MAP_IMAGE, q), m_image(img) {}
 
+    bool should_early_flush() const override final { return false; }
+
     const std::vector<cvk_mem*> memory_objects() const override {
         return {m_image};
     }
@@ -1072,6 +1087,8 @@ struct cvk_command_unmap_image final : public cvk_command {
           m_mapped_ptr(mapped_ptr),
           m_image(image) { // FIXME crashes when the mapping doesn't exist
     }
+
+    bool should_early_flush() const override final { return false; }
 
     const std::vector<cvk_mem*> memory_objects() const override final {
         return {m_image};
