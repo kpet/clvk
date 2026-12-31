@@ -26,6 +26,9 @@ struct cvk_device_properties_mali : public cvk_device_properties_virtual {
     std::string vendor() const override final { return "ARM"; }
     uint32_t max_first_cmd_batch_size() const override final { return 10; }
     uint32_t max_cmd_group_size() const override final { return 1; }
+    std::string clspv_options() const override final {
+        return "-hack-convert-to-float";
+    }
 
     cvk_device_properties_mali(const uint32_t deviceID,
                                const VkDriverId driverID)
@@ -101,6 +104,20 @@ struct cvk_device_properties_adreno_x1_85
     uint32_t max_compute_units() const override final { return 6; }
     uint32_t max_first_cmd_batch_size() const override final { return 10; }
     uint32_t max_cmd_group_size() const override final { return 1; }
+    std::set<std::string> clspv_native_builtins() const override final {
+        return std::set<std::string>({
+            "ceil",       "copysign",    "exp2",           "fdim",
+            "floor",      "fmax",        "fmin",           "frexp",
+            "half_cos",   "half_exp",    "half_exp10",     "half_exp2",
+            "half_log",   "half_log10",  "half_log2",      "half_powr",
+            "half_rsqrt", "half_sin",    "half_sqrt",      "half_tan",
+            "isequal",    "isgreater",   "isgreaterequal", "isinf",
+            "isless",     "islessequal", "islessgreater",  "isnan",
+            "isnormal",   "isnotequal",  "isordered",      "isunordered",
+            "mad",        "rint",        "round",          "rsqrt",
+            "signbit",    "sqrt",        "trunc",
+        });
+    }
 };
 
 static bool isQualcommDevice(const uint32_t vendorID) {
@@ -133,15 +150,15 @@ struct cvk_device_properties_intel : public cvk_device_properties_virtual {
     uint32_t max_cmd_group_size() const override final { return 1; }
     std::set<std::string> clspv_native_builtins() const override final {
         return std::set<std::string>({
-            "ceil",        "copysign",  "exp2",        "floor",
-            "fma",         "fmax",      "fmin",        "half_exp",
-            "half_exp10",  "half_exp2", "half_log",    "half_log10",
-            "half_log2",   "half_powr", "half_rsqrt",  "half_sqrt",
-            "isequal",     "isfinite",  "isgreater",   "isgreaterequal",
-            "isinf",       "isless",    "islessequal", "islessgreater",
-            "isnan",       "isnormal",  "isnotequal",  "isordered",
-            "isunordered", "mad",       "rint",        "round",
-            "rsqrt",       "signbit",   "sqrt",        "trunc",
+            "ceil",      "copysign",    "floor",          "fma",
+            "fmax",      "fmin",        "half_exp",       "half_exp10",
+            "half_exp2", "half_log",    "half_log10",     "half_log2",
+            "half_powr", "half_rsqrt",  "half_sqrt",      "isequal",
+            "isfinite",  "isgreater",   "isgreaterequal", "isinf",
+            "isless",    "islessequal", "islessgreater",  "isnan",
+            "isnormal",  "isnotequal",  "isordered",      "isunordered",
+            "mad",       "rint",        "round",          "rsqrt",
+            "signbit",   "sqrt",        "trunc",
         });
     }
     std::string clspv_options() const override final {
@@ -192,9 +209,7 @@ struct cvk_device_properties_amd : public cvk_device_properties_virtual {
             "trunc",
         });
     }
-    std::string clspv_options() const override final {
-        return "-hack-convert-to-float";
-    }
+    bool keep_memory_allocations_mapped() const override final { return true; }
 };
 
 static bool isAMDDevice(const char* name, const uint32_t vendorID) {
